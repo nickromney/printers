@@ -145,3 +145,23 @@ EOF
   [ "$status" -eq 0 ]
   assert_output_contains "$output" "mac_queue_health=degraded"
 }
+
+@test "plain print_engine_health is stuck when IPP reports a full spool" {
+  set_mock_state status_mode ready
+  set_mock_state ipp_mode spool-full
+
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" "print_engine_health=stuck"
+}
+
+@test "plain print_engine_health is healthy when only IPP status can be read" {
+  printf '#!/usr/bin/env bash\nexit 7\n' > "${MOCK_BIN}/curl"
+
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" "print_engine_health=healthy"
+  assert_output_contains "$output" "status_category=unknown"
+}

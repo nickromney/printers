@@ -162,3 +162,57 @@ setup() {
   assert_output_contains "$output" "host=hp-ipp-printer.local"
   assert_output_contains "$output" "ipv4=192.0.2.25"
 }
+
+@test "a signal during the reset stops the repair before the next step" {
+  cat > "${MOCK_BIN}/nc" <<'MOCK'
+#!/usr/bin/env bash
+kill -s "$REPAIR_SIGNAL" "$REPAIR_PID"
+MOCK
+
+  for signal_case in INT:130 TERM:143; do
+    export REPAIR_SIGNAL="${signal_case%%:*}"
+    rm -f "${MOCK_STATE_DIR}/last_eprint_put_payload.xml"
+
+    # repair.sh execs, so the pid perl exports stays the pid of the repair.
+    run perl -e '$SIG{INT} = "DEFAULT"; $ENV{REPAIR_PID} = $$; exec @ARGV' \
+      "$REPAIR_SCRIPT_UNDER_TEST" --host 192.0.2.25 --execute --plain
+
+    [ "$status" -eq "${signal_case##*:}" ]
+    assert_file_not_exists "${MOCK_STATE_DIR}/last_eprint_put_payload.xml"
+  done
+}
+
+@test "every repair PUT has a time limit" {
+  set_mock_state job_list_mode processing
+  mv "${MOCK_BIN}/curl" "${MOCK_BIN}/curl.mock"
+  cat > "${MOCK_BIN}/curl" <<'MOCK'
+#!/usr/bin/env bash
+case " $* " in
+  *" -X PUT "*)
+    case " $* " in
+      *" --max-time "*) echo limited ;;
+      *) echo unlimited ;;
+    esac >> "${MOCK_PRINTER_STATE_DIR}/put_limits.txt"
+    ;;
+esac
+exec "$0.mock" "$@"
+MOCK
+  chmod +x "${MOCK_BIN}/curl"
+
+  run "$REPAIR_SCRIPT_UNDER_TEST" --host 192.0.2.25 --execute --plain
+
+  [ "$status" -eq 0 ]
+  # One ePrint PUT and one job-cancel PUT.
+  [ "$(cat "${MOCK_STATE_DIR}/put_limits.txt")" = $'limited\nlimited' ]
+}
+
+@test "repair does not send a job cancel to a host named in the job URL" {
+  set_mock_state job_list_mode processing
+  sed -i.bak 's#<j:JobUrl>/Jobs#<j:JobUrl>@other-host/Jobs#' "${MOCK_BIN}/curl"
+
+  run "$REPAIR_SCRIPT_UNDER_TEST" --host 192.0.2.25 --execute
+
+  [ "$status" -eq 0 ]
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_job_cancel_payload.xml"
+  assert_output_contains "$output" "Skipped job URL that is not a path on the printer: @other-host/Jobs/JobList/10"
+}

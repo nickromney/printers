@@ -50,6 +50,7 @@ setup_mock_printer_env() {
   create_mock_nc
   create_mock_curl
   create_mock_lp
+  create_mock_cupsenable
 }
 
 assert_output_contains() {
@@ -173,6 +174,8 @@ create_mock_ipptool() {
 set -eu
 
 mode="$(cat "${MOCK_PRINTER_STATE_DIR}/ipp_mode")"
+[ "${1:-} ${2:-}" = "-T 10" ] || { echo "ipptool called without a time limit" >&2; exit 1; }
+shift 2
 printf '%s\n' "${2:-}" >> "${MOCK_PRINTER_STATE_DIR}/ipp_uris.txt"
 reasons="none"
 uptime=1234
@@ -319,6 +322,14 @@ printf 'request id is %s-1 (1 file(s))\n' "${dest:-unknown}"
 exit 0
 EOF
   chmod +x "${MOCK_BIN}/lp"
+}
+
+create_mock_cupsenable() {
+  cat > "${MOCK_BIN}/cupsenable" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${MOCK_PRINTER_STATE_DIR:?}/cupsenable_args.txt"
+EOF
+  chmod +x "${MOCK_BIN}/cupsenable"
 }
 
 create_mock_curl() {

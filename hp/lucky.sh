@@ -11,7 +11,8 @@
 # What it does:
 #   1. Finds your printer automatically (or uses --host if given)
 #   2. Checks if anything looks wrong
-#   3. Tries to fix it if so (clears stuck jobs, resets cloud connection)
+#   3. Tries to fix it if so (clears stuck jobs, resets cloud connection,
+#      re-enables a disabled Mac queue, unless --host is given)
 #   4. Sends a test page with black and colour ink to prove the printer works
 
 set -u
@@ -68,19 +69,49 @@ plain_field() {
 
 # "stuck"    — job is trapped in the print engine (most common cause of "it just stopped")
 # "degraded" — the printer has logged internal errors
-# "degraded" mac_queue — the CUPS queue is disabled on this Mac
+# A disabled Mac queue alone is no reason to reset the printer.
 needs_repair() {
-  local print_engine_health="$1"
-  local mac_queue_health="$2"
-
-  case "$print_engine_health:$mac_queue_health" in
-    stuck:*|degraded:*|*:degraded) return 0 ;;
+  case "$1" in
+    stuck|degraded) return 0 ;;
   esac
   return 1
 }
 
+# Prints what to do with the Mac queue: nothing, enable or leave.
+# With --host, the queue is still this Mac's default one and may print elsewhere.
+# A matching address is no proof: one print server can share several printers.
+plan_mac_queue() {
+  if [ "$1" != "degraded" ]; then
+    printf 'nothing'
+  elif [ -z "$EXPLICIT_HOST" ]; then
+    printf 'enable'
+  else
+    printf 'leave'
+  fi
+}
+
+apply_mac_queue_plan() {
+  case "$1" in
+    enable) enable_mac_queue "$2" ;;
+    leave)
+      printf '  The print queue %s is disabled. It was left alone because it may belong to another printer.\n' "$2"
+      printf '  If it is the right one, run: sudo cupsenable %s\n' "$2"
+      ;;
+  esac
+}
+
+enable_mac_queue() {
+  # Output stays visible: cupsenable may ask for a password.
+  if cupsenable "$1"; then
+    printf '  Re-enabled the print queue.\n'
+  else
+    printf '  Could not re-enable the print queue, so the test page may not print.\n'
+    printf '  Try: sudo cupsenable %s\n' "$1"
+  fi
+}
+
 main() {
-  local diag_output queue host_ip print_engine_health
+  local diag_output queue host_ip print_engine_health mac_queue_health mac_queue_plan
   local host_args=()
 
   parse_args "$@"
@@ -96,6 +127,7 @@ main() {
   queue="$(plain_field "$diag_output" queue)"
   host_ip="$(plain_field "$diag_output" ipv4)"
   print_engine_health="$(plain_field "$diag_output" print_engine_health)"
+  mac_queue_health="$(plain_field "$diag_output" mac_queue_health)"
 
   printf '  Found: %s\n' "${queue:-unknown}"
   if [ "${host_ip:-unknown}" != "unknown" ]; then
@@ -104,16 +136,22 @@ main() {
     [ -n "$EXPLICIT_HOST" ] || host_args=(--host "$host_ip")
   fi
 
-  if needs_repair "$print_engine_health" "$(plain_field "$diag_output" mac_queue_health)"; then
+  mac_queue_plan="$(plan_mac_queue "$mac_queue_health")"
+
+  if needs_repair "$print_engine_health"; then
     printf '\n  Found a problem with the printer (%s). Trying to fix it...\n' "$print_engine_health"
     # --plain suppresses technical prose while still running all repair actions.
     "$script_dir/repair.sh" --execute --plain ${host_args[@]+"${host_args[@]}"} >/dev/null 2>&1 || true
     printf '  Repair attempted. The test page below will help check whether printing works.\n'
   elif [ "$print_engine_health" = "unknown" ]; then
     printf '  Printer status could not be read. The test page below checks printing.\n'
+  elif [ "$mac_queue_plan" != "nothing" ]; then
+    printf '  The printer looks OK, but the print queue on this Mac is disabled.\n'
   else
     printf '  Everything looks OK.\n'
   fi
+  # Last, so that no held job reaches the printer while it is being reset.
+  apply_mac_queue_plan "$mac_queue_plan" "$queue"
 
   printf '\n'
   "$script_dir/prove-print.sh" ${host_args[@]+"${host_args[@]}"}

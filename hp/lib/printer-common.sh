@@ -241,7 +241,8 @@ http_put_xml() {
   local payload="$2"
   local response_file="$3"
 
-  curl -sS -o "$response_file" -w '%{http_code}' \
+  # Longer than fetch_url: the printer may still be coming back from a reset.
+  curl -sS --max-time 30 -o "$response_file" -w '%{http_code}' \
     -X PUT \
     -H 'Content-Type: text/xml' \
     --data-binary "$payload" \
@@ -868,6 +869,11 @@ cancel_processing_jobs() {
 
   while IFS= read -r job_url; do
     [ -n "$job_url" ] || continue
+    # The URL is appended to the host, so anything but a path could change the host.
+    if [ "${job_url#/}" = "$job_url" ]; then
+      EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Skipped job URL that is not a path on the printer: ${job_url}\n"
+      continue
+    fi
     put_result="$(put_with_response send_hp_job_cancel_put "$ENDPOINT_HOST" "$job_url")"
     EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}PUT ${job_url} -> ${put_result%%$'\t'*}\n${put_result#*$'\t'}\n"
   done <<EOF
@@ -922,17 +928,21 @@ collect_ipp_jobs() {
   IPP_PROCESSING_JOB_COUNT="$(count_matching_lines "$IPP_JOBS_SUMMARY" "job-state=processing")"
 }
 
-collect_ipp_state() {
+collect_ipp_attributes() {
   IPP_RAW=""
   if can_query_ipp; then
     IPP_RAW="$(ipp_query "$ENDPOINT_HOST" get-printer-attributes)"
   fi
+  extract_ipp_fields "$IPP_RAW"
+}
+
+collect_ipp_state() {
+  collect_ipp_attributes
   collect_ipp_jobs
   if can_query_ipp; then
     save_raw "10-ipp-attributes.txt" "$IPP_RAW"
     save_raw "11-ipp-jobs.txt" "$IPP_JOBS_RAW"
   fi
-  extract_ipp_fields "$IPP_RAW"
 }
 
 # Derive every HP field from whichever *_XML variables are populated.
@@ -1113,7 +1123,7 @@ emit_plain_summary() {
 }
 
 run_plain_report() {
-  IPP_STATE_REASONS=""
+  collect_ipp_attributes
   clear_endpoint_variables "$HP_REPORT_ENDPOINTS"
   collect_hp_state "$HP_PLAIN_ENDPOINTS"
   collect_ipp_jobs
@@ -1645,5 +1655,14 @@ main() {
   fi
 }
 
-trap cleanup_temp_files EXIT INT TERM
+# Clean up, then die of the signal itself so a calling script stops too.
+stop_on_signal() {
+  cleanup_temp_files
+  trap - EXIT "$1"
+  kill -s "$1" "$$"
+}
+
+trap cleanup_temp_files EXIT
+trap 'stop_on_signal INT' INT
+trap 'stop_on_signal TERM' TERM
 main "$@"
