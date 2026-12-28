@@ -6,7 +6,7 @@ It is an unofficial compatibility tool for printers you own or administer. It is
 
 The main scripts are [`diagnostics.sh`](./diagnostics.sh), [`repair.sh`](./repair.sh), [`lucky.sh`](./lucky.sh), and [`prove-print.sh`](./prove-print.sh). The first two cover inspection and repair; the latter two cover one-command troubleshooting and ink proof-printing:
 
-- **[`lucky.sh`](./lucky.sh)** — "I'm feeling lucky." Runs diagnostics, applies the repair recipe if a problem is detected, then sends a colour test page to prove the printer is working. The friendliest entry point for a non-technical user.
+- **[`lucky.sh`](./lucky.sh)** — "I'm feeling lucky." Runs diagnostics, applies the repair recipe if the printer has a problem, then re-enables the Mac print queue if it is disabled, then sends a colour test page to prove the printer is working. The friendliest entry point for a non-technical user.
 - **[`prove-print.sh`](./prove-print.sh)** — Sends a PostScript test page with one line in black ink and one line in colour (blue) ink. Use this to answer "has my colour cartridge run out?" with physical evidence on paper.
 
 The diagnostic and repair scripts share the same layered checks but keep read-only inspection and repair actions separate:
@@ -29,6 +29,8 @@ chmod +x ./hp/lucky.sh
 ```
 
 `lucky.sh` auto-detects the printer, repairs it if needed, then prints a test page with black and colour ink. No other flags required.
+
+If the Mac print queue is disabled, `lucky.sh` re-enables it, even if you paused it on purpose, and any jobs waiting in it will then print. With `--host` it leaves the queue alone, because the queue may belong to another printer, and prints the command to run instead.
 
 ### Prove the colour cartridge is working
 

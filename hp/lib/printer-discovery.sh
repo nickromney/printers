@@ -80,7 +80,7 @@ ipp_query() {
   local host="$1"
   local test_name="$2"
 
-  ipptool -tv "ipp://$host/ipp/print" "/usr/share/cups/ipptool/$test_name.test" 2>&1 || true
+  ipptool -T 10 -tv "ipp://$host/ipp/print" "/usr/share/cups/ipptool/$test_name.test" 2>&1 || true
 }
 
 # The system default queue, else the first queue lpstat lists.
