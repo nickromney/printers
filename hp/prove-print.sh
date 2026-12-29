@@ -27,8 +27,10 @@ Description:
   Use this to confirm both ink cartridges are working.
 
 Options:
-  --queue NAME       CUPS queue name. Detected automatically if not given.
+  --queue NAME       CUPS queue to print on. Detected automatically if not given.
   --host HOST        Printer hostname or IP address. Detected automatically.
+                     Without --queue, the page goes to the one queue that
+                     prints to HOST; if there is not exactly one, it stops.
   --timeout SECONDS  Timeout for printer discovery. Default: 4
   -h, --help         Show this help text.
 
@@ -45,9 +47,10 @@ parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --queue|--host|--timeout)
-        if [ "$#" -lt 2 ]; then
+        if is_blank "${2:-}"; then
           parse_error="$1 requires a value"
           shift
+          [ "$#" -eq 0 ] || shift
           continue
         fi
         set_option "$1" "$2"
@@ -211,6 +214,10 @@ main() {
   have lpstat || die "lpstat is required"
   have lp     || die "lp is required"
 
+  # With --host, the default queue may belong to another printer.
+  if [ -z "$QUEUE" ] && [ -n "$HOST" ]; then
+    QUEUE="$(queue_for_host "$HOST" "$TIMEOUT_SECONDS")" || exit $?
+  fi
   [ -n "$QUEUE" ] || QUEUE="$(detect_default_queue)"
   [ -n "$QUEUE" ] || die "No CUPS printer queue found. Use --queue or connect a printer."
   [ -n "$HOST" ] || discover_host

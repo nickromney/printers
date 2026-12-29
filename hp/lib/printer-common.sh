@@ -51,7 +51,7 @@ POST_ACTION_IPP_QUEUED=""
 MONITOR_LAST_ACTIVE=0
 
 # Endpoints read for the --plain summary: VARIABLE|path|raw capture name.
-# Plain mode does not write raw captures, so the third column is empty.
+# Plain mode saves no HP captures, so the third column is empty. It does save the IPP ones.
 HP_PLAIN_ENDPOINTS="
 PRODUCT_STATUS_XML|/DevMgmt/ProductStatusDyn.xml|
 PRODUCT_LOGS_XML|/DevMgmt/ProductLogsDyn.xml|
@@ -722,7 +722,7 @@ parse_args() {
     case "$1" in
       diagnose|repair) handle_subcommand "$1" ;;
       --queue|--host|--community|--output-dir|--timeout|--interval|--samples)
-        if [ "$#" -lt 2 ]; then
+        if is_blank "${2:-}"; then
           set_parse_error "$1 requires a value"
         else
           set_value_option "$1" "$2"
@@ -939,6 +939,10 @@ collect_ipp_attributes() {
 collect_ipp_state() {
   collect_ipp_attributes
   collect_ipp_jobs
+  save_ipp_captures
+}
+
+save_ipp_captures() {
   if can_query_ipp; then
     save_raw "10-ipp-attributes.txt" "$IPP_RAW"
     save_raw "11-ipp-jobs.txt" "$IPP_JOBS_RAW"
@@ -1128,6 +1132,7 @@ run_plain_report() {
   collect_hp_state "$HP_PLAIN_ENDPOINTS"
   collect_ipp_jobs
   classify_health
+  save_ipp_captures
   emit_plain_summary
 }
 

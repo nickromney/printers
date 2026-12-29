@@ -32,6 +32,8 @@ chmod +x ./hp/lucky.sh
 
 If the Mac print queue is disabled, `lucky.sh` re-enables it, even if you paused it on purpose, and any jobs waiting in it will then print. With `--host` it leaves the queue alone, because the queue may belong to another printer, and prints the command to run instead.
 
+With `--host`, both `lucky.sh` and `prove-print.sh` use the one print queue on this Mac whose device is that host, so the test page comes out of the printer you named. If no queue or more than one matches, they stop and ask for `--queue NAME`. A `--queue` you give is used as it is.
+
 ### Prove the colour cartridge is working
 
 ```bash

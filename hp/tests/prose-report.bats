@@ -166,3 +166,11 @@ add_finished_page_to_queue_detail() {
   assert_output_equals_file "$output" "${BATS_TEST_DIRNAME}/fixtures/plain-diagnostics.expected"
   assert_file_not_exists "${MOCK_OUTPUT_DIR}/21-product-status.xml"
 }
+
+@test "plain mode with save-raw keeps the IPP attributes and jobs" {
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain --output-dir "$MOCK_OUTPUT_DIR"
+
+  [ "$status" -eq 0 ]
+  assert_file_contains "${MOCK_OUTPUT_DIR}/10-ipp-attributes.txt" "printer-state"
+  [ -f "${MOCK_OUTPUT_DIR}/11-ipp-jobs.txt" ]
+}

@@ -121,14 +121,14 @@ Ink levels before printing:
 }
 
 @test "prove-print keeps an explicit host instead of rediscovering" {
-  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99 --queue HP_Test_Series__ABC123_
 
   [ "$status" -eq 0 ]
   [ "$(cat "${MOCK_STATE_DIR}/ipp_uris.txt")" = "ipp://192.0.2.99/ipp/print" ]
 }
 
 @test "prove-print uses an unresolvable hostname as given" {
-  run "$PROVE_PRINT_UNDER_TEST" --host printer.invalid
+  run "$PROVE_PRINT_UNDER_TEST" --host printer.invalid --queue HP_Test_Series__ABC123_
 
   [ "$status" -eq 0 ]
   [ "$(cat "${MOCK_STATE_DIR}/ipp_uris.txt")" = "ipp://printer.invalid/ipp/print" ]
@@ -157,4 +157,67 @@ Ink levels before printing:
 
   [ "$status" -eq 2 ]
   assert_output_contains "$output" "ERROR: --queue requires a value"
+}
+
+# A second queue, for another printer.
+add_queue() {
+  sed -i.bak "s#^device for \$queue: #device for $1: $2\\ndevice for \$queue: #" "${MOCK_BIN}/lpstat"
+}
+
+@test "prove-print refuses an empty or blank --queue or --host and prints nothing" {
+  for option in --queue --host; do
+    for value in "" " "; do
+      run "$PROVE_PRINT_UNDER_TEST" "$option" "$value"
+      [ "$status" -eq 2 ]
+      assert_output_contains "$output" "ERROR: $option requires a value"
+      assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
+    done
+  done
+}
+
+@test "prove-print --host prints on the queue for that address, not the default one" {
+  add_queue Office "socket://192.0.2.99:9100"
+
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MOCK_STATE_DIR}/last_lp_dest.txt")" = "Office" ]
+}
+
+@test "prove-print --host matches a queue by name or by resolved address" {
+  for host in hp-test-printer.local HP-Test-Printer.local. 192.0.2.25; do
+    run "$PROVE_PRINT_UNDER_TEST" --host "$host"
+    [ "$status" -eq 0 ]
+    [ "$(cat "${MOCK_STATE_DIR}/last_lp_dest.txt")" = "HP_Test_Series__ABC123_" ]
+  done
+}
+
+@test "prove-print --host refuses when no queue or several queues use that address" {
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99
+  [ "$status" -eq 2 ]
+  assert_output_contains "$output" "No print queue on this Mac uses 192.0.2.99. Pass --queue NAME."
+
+  add_queue Office "ipp://192.0.2.99/ipp/print"
+  add_queue Shared "lpd://192.0.2.99/queue"
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99
+  [ "$status" -eq 2 ]
+  assert_output_contains "$output" "Several print queues on this Mac use 192.0.2.99"
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
+}
+
+@test "prove-print keeps an explicit --queue even when --host is another printer" {
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99 --queue Other_Queue
+
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MOCK_STATE_DIR}/last_lp_dest.txt")" = "Other_Queue" ]
+}
+
+@test "prove-print --host with a name that does not resolve prints nothing" {
+  add_queue Office "ipp://office-printer.invalid/ipp/print"
+
+  run "$PROVE_PRINT_UNDER_TEST" --host typo.invalid
+
+  [ "$status" -eq 2 ]
+  assert_output_contains "$output" "No print queue on this Mac uses typo.invalid."
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
 }
