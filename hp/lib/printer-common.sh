@@ -1130,7 +1130,7 @@ run_plain_report() {
   collect_ipp_attributes
   clear_endpoint_variables "$HP_REPORT_ENDPOINTS"
   collect_hp_state "$HP_PLAIN_ENDPOINTS"
-  collect_ipp_jobs
+  collect_ipp_state
   classify_health
   save_ipp_captures
   emit_plain_summary
