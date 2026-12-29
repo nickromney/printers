@@ -157,6 +157,10 @@ case "${1:-}" in
       hp-test-printer.local|hp-ipp-printer.local)
         printf '21:18:29 Add 2 3 %s. 192.0.2.25 120\n' "$3"
         ;;
+      *)
+        # What macOS prints for a name that does not resolve.
+        printf '21:18:29 Add 2 0 %s. 0.0.0.0 108002 No Such Record\n' "${3:-}"
+        ;;
     esac
     ;;
   *)

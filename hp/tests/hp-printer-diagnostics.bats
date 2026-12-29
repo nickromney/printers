@@ -216,3 +216,20 @@ MOCK
   assert_file_not_exists "${MOCK_STATE_DIR}/last_job_cancel_payload.xml"
   assert_output_contains "$output" "Skipped job URL that is not a path on the printer: @other-host/Jobs/JobList/10"
 }
+
+@test "an empty option value is refused, so repair cannot fall back to the default printer" {
+  for value in "" " "; do
+    run "$REPAIR_SCRIPT_UNDER_TEST" --host "$value" --execute --plain
+
+    [ "$status" -ne 0 ]
+    assert_output_contains "$output" "--host requires a value"
+    assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+  done
+}
+
+@test "repair never sends the reset to 0.0.0.0 for a name that does not resolve" {
+  run "$REPAIR_SCRIPT_UNDER_TEST" --host typo.invalid --execute --plain
+
+  assert_file_not_contains "${MOCK_STATE_DIR}/last_nc_args.txt" "0.0.0.0"
+  assert_file_contains "${MOCK_STATE_DIR}/last_nc_args.txt" "typo.invalid 9100"
+}

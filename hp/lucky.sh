@@ -20,17 +20,25 @@ set -o pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# shellcheck source=SCRIPTDIR/lib/printer-discovery.sh
+. "$script_dir/lib/printer-discovery.sh"
+
 EXPLICIT_HOST=""
+EXPLICIT_QUEUE=""
+TIMEOUT_SECONDS=4
 
 usage() {
   cat <<'EOF'
-Usage: ./hp/lucky.sh [--host HOST]
+Usage: ./hp/lucky.sh [--queue NAME] [--host HOST]
 
 Auto-diagnoses your printer, runs repair if needed, then proves printing works.
 No flags are required — just run it.
 
 Options:
+  --queue NAME  CUPS queue to use (the default queue if not given).
   --host HOST   Printer hostname or IP (detected automatically if not given).
+                Without --queue, uses the one queue that prints to HOST;
+                if there is not exactly one, stops and changes nothing.
   -h, --help    Show this help text.
 EOF
 }
@@ -40,10 +48,12 @@ parse_args() {
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --host)
-        [ "$#" -ge 2 ] || { parse_error="--host requires a value"; shift; continue; }
-        EXPLICIT_HOST="$2"
-        shift 2
+      --host|--queue)
+        # A blank --host would count as none and allow the queue to be re-enabled.
+        ! is_blank "${2:-}" || parse_error="$1 requires a value"
+        set_option "$1" "${2:-}"
+        shift
+        [ "$#" -eq 0 ] || shift
         ;;
       -h|--help)
         usage
@@ -59,6 +69,22 @@ parse_args() {
   if [ -n "$parse_error" ]; then
     printf 'ERROR: %s\n' "$parse_error" >&2
     exit 2
+  fi
+}
+
+set_option() {
+  case "$1" in
+    --host) EXPLICIT_HOST="$2" ;;
+    --queue) EXPLICIT_QUEUE="$2" ;;
+  esac
+}
+
+# With --host, the default queue may belong to another printer, so pick by address.
+choose_queue() {
+  if [ -n "$EXPLICIT_QUEUE" ] || [ -z "$EXPLICIT_HOST" ]; then
+    printf '%s' "$EXPLICIT_QUEUE"
+  else
+    queue_for_host "$EXPLICIT_HOST" "$TIMEOUT_SECONDS"
   fi
 }
 
@@ -112,19 +138,24 @@ enable_mac_queue() {
 
 main() {
   local diag_output queue host_ip print_engine_health mac_queue_health mac_queue_plan
-  local host_args=()
+  local host_args=() queue_args=()
 
   parse_args "$@"
   [ -z "$EXPLICIT_HOST" ] || host_args=(--host "$EXPLICIT_HOST")
 
+  queue="$(choose_queue)" || exit $?
+  [ -z "$queue" ] || queue_args=(--queue "$queue")
+
   printf '\nChecking your printer...\n'
 
-  diag_output="$("$script_dir/diagnostics.sh" --plain ${host_args[@]+"${host_args[@]}"} 2>/dev/null)" || {
+  diag_output="$("$script_dir/diagnostics.sh" --plain ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"} 2>/dev/null)" || {
     printf 'ERROR: Could not find your printer. Is it turned on and connected to the network?\n' >&2
     exit 1
   }
 
   queue="$(plain_field "$diag_output" queue)"
+  # Pin repair and the test page to the queue that was checked.
+  [ -z "$queue" ] || queue_args=(--queue "$queue")
   host_ip="$(plain_field "$diag_output" ipv4)"
   print_engine_health="$(plain_field "$diag_output" print_engine_health)"
   mac_queue_health="$(plain_field "$diag_output" mac_queue_health)"
@@ -141,7 +172,7 @@ main() {
   if needs_repair "$print_engine_health"; then
     printf '\n  Found a problem with the printer (%s). Trying to fix it...\n' "$print_engine_health"
     # --plain suppresses technical prose while still running all repair actions.
-    "$script_dir/repair.sh" --execute --plain ${host_args[@]+"${host_args[@]}"} >/dev/null 2>&1 || true
+    "$script_dir/repair.sh" --execute --plain ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"} >/dev/null 2>&1 || true
     printf '  Repair attempted. The test page below will help check whether printing works.\n'
   elif [ "$print_engine_health" = "unknown" ]; then
     printf '  Printer status could not be read. The test page below checks printing.\n'
@@ -154,7 +185,8 @@ main() {
   apply_mac_queue_plan "$mac_queue_plan" "$queue"
 
   printf '\n'
-  "$script_dir/prove-print.sh" ${host_args[@]+"${host_args[@]}"}
+  "$script_dir/prove-print.sh" ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"}
 }
 
+trap cleanup_temp_files EXIT
 main "$@"

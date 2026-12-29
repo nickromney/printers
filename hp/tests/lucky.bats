@@ -122,7 +122,7 @@ EOF
 @test "lucky passes an explicit host through to repair and prove-print" {
   printf 'processing\n' > "${MOCK_STATE_DIR}/job_list_mode"
 
-  run "$LUCKY_UNDER_TEST" --host 192.0.2.99
+  run "$LUCKY_UNDER_TEST" --host 192.0.2.99 --queue HP_Test_Series__ABC123_
 
   [ "$status" -eq 0 ]
   assert_file_contains "${MOCK_STATE_DIR}/last_nc_args.txt" "192.0.2.99 9100"
@@ -234,7 +234,7 @@ MOCK
   for target in 192.0.2.25 192.0.2.99; do
     # The first repair clears the job.
     set_mock_state job_list_mode processing
-    run "$LUCKY_UNDER_TEST" --host "$target"
+    run "$LUCKY_UNDER_TEST" --host "$target" --queue HP_Test_Series__ABC123_
 
     [ "$status" -eq 0 ]
     assert_file_not_exists "${MOCK_STATE_DIR}/cupsenable_args.txt"
@@ -254,4 +254,57 @@ MOCK
   assert_output_contains "$output" "sudo cupsenable HP_Test_Series__ABC123_"
   assert_output_not_contains "$output" "Re-enabled the print queue."
   assert_output_not_contains "$output" "Repair attempted."
+}
+
+@test "lucky refuses an empty --host and leaves the print queue alone" {
+  sed -i.bak 's/is idle.  enabled since/disabled since/' "${MOCK_BIN}/lpstat"
+
+  run "$LUCKY_UNDER_TEST" --host ""
+
+  [ "$status" -eq 2 ]
+  assert_output_contains "$output" "ERROR: --host requires a value"
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_file.ps"
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+}
+
+@test "lucky refuses a blank --host or --queue" {
+  for option in --host --queue; do
+    run "$LUCKY_UNDER_TEST" "$option" " "
+    [ "$status" -eq 2 ]
+    assert_output_contains "$output" "ERROR: $option requires a value"
+    assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_file.ps"
+  done
+}
+
+@test "lucky --host refuses before checking or repairing when no queue uses that address" {
+  printf 'processing\n' > "${MOCK_STATE_DIR}/job_list_mode"
+
+  run "$LUCKY_UNDER_TEST" --host 192.0.2.99
+
+  [ "$status" -eq 2 ]
+  assert_output_contains "$output" "Pass --queue NAME."
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_file.ps"
+}
+
+@test "lucky --host checks and prints on the queue for that address" {
+  sed -i.bak 's#^device for \$queue: #device for Office: socket://192.0.2.99\ndevice for $queue: #' "${MOCK_BIN}/lpstat"
+  sed -i.bak 's#^  "-l -p HP_Test_Series__ABC123_")#  "-l -p Office"|"-W all -o Office"|"-W not-completed -o Office") exit 0 ;;\n&#' "${MOCK_BIN}/lpstat"
+
+  run "$LUCKY_UNDER_TEST" --host 192.0.2.99
+
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" "Found: Office"
+  [ "$(cat "${MOCK_STATE_DIR}/last_lp_dest.txt")" = "Office" ]
+}
+
+@test "lucky --host with a name that does not resolve changes and prints nothing" {
+  sed -i.bak "s#^device for \$queue: #device for Office: ipp://office-printer.invalid/ipp/print\\ndevice for \$queue: #" "${MOCK_BIN}/lpstat"
+
+  run "$LUCKY_UNDER_TEST" --host typo.invalid
+
+  [ "$status" -eq 2 ]
+  assert_output_contains "$output" "No print queue on this Mac uses typo.invalid."
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
 }
