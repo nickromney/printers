@@ -32,6 +32,12 @@ chmod +x ./hp/lucky.sh
 
 If the Mac print queue is disabled, `lucky.sh` re-enables it, even if you paused it on purpose, and any jobs waiting in it will then print. With `--host` it leaves the queue alone, because the queue may belong to another printer, and prints the command to run instead.
 
+Without `--queue` or `--host`, the scripts use the default print queue, or the only one. If there are several and no default, they stop and ask for `--queue NAME`.
+
+If the queue is holding new jobs (`cupsdisable --hold`), `lucky.sh` prints the `sudo cupsenable --release NAME` command and leaves it held.
+
+`lucky.sh` repairs only a printer that is stuck or has logged an internal error. A printer that is busy is left alone, and so is one that waits for paper, a closed cover or similar: `lucky.sh` says what it needs. If a repair step failed, `lucky.sh` names it, still sends the test page, and exits 1.
+
 With `--host`, both `lucky.sh` and `prove-print.sh` use the one print queue on this Mac whose device is that host, so the test page comes out of the printer you named. If no queue or more than one matches, they stop and ask for `--queue NAME`. A `--queue` you give is used as it is.
 
 ### Prove the colour cartridge is working
@@ -66,6 +72,19 @@ An idle local queue does not establish printer readiness. If neither HP nor IPP
 status can be observed, the plain summary reports `print_engine_health=unknown`;
 queue and cloud health retain their separate evidence.
 
+`print_engine_health` is one of:
+
+| Value | Meaning |
+| --- | --- |
+| `healthy` | Ready, with nothing in progress. |
+| `active` | Busy. This includes a full spool while IPP shows a job printing, and copies, scans and faxes, which are named. |
+| `needs-attention` | Waiting for a person; `print_engine_detail` says for what. |
+| `stuck` | IPP says the printer is idle, but its spool is full or HP still lists the same print job as processing after a second look, 5 seconds later (`HP_STUCK_RECHECK_SECONDS`). |
+| `degraded` | Known to be free, but its internal error log is not empty. |
+| `unknown` | Its state could not be read, or not well enough to tell whether a job is printing, for example because IPP did not list its jobs, or HP's job list gave no answer. |
+
+`mac_queue_health` is `healthy`, `active`, `degraded` (disabled), `held` (holding new jobs) or `unknown`.
+
 Use `--plain` on either wrapper when you need a stable `key=value` summary for scripts or fixtures instead of the full prose report. The repair script keeps the full repair steps behind the recipe so the public surface stays simple.
 
 When `--save-raw` is enabled, the script writes the unmodified responses to a timestamped directory so you can inspect the raw IPP, XML, and SNMP output later.
@@ -80,11 +99,17 @@ When `--monitor-printing` is enabled on `diagnostics.sh`, the script keeps sampl
 - HP `ProductLogsDyn.xml`
 - HP firmware-update, ePrint, and event-table endpoints
 
-When `repair.sh` runs the full repair recipe, it may send a soft HP PJL reset over TCP port `9100` before collecting diagnostics. This is a network soft reset, not a factory reset.
+### What `repair.sh --execute` does
 
-When `repair.sh` runs the full repair recipe, it may try to clear printer-side `Processing` jobs via HP's `/Jobs/JobList/{id}` API and fall back to a soft PJL reset if those jobs remain stuck. This path is intentionally best-effort.
+It is for a printer you know is stuck: it does not check first, and it also ends a job that is printing normally. If the host name has no address, it stops before changing anything. Otherwise it reads the state of the printer's jobs and web services, then runs these steps:
 
-When `repair.sh` runs the full repair recipe, it may send a `PUT` to `/ePrint/ePrintConfigDyn.xml` with only the writable ePrint fields. On tested printers that disables HP web services, sets `RegistrationState=unregistered`, and clears the HP Connected / Instant Ink panel warning without touching the local print queue.
+1. `soft-reset-pjl`: sends a soft HP PJL reset over TCP port `9100`. This is a network soft reset, not a factory reset. Left out while the printer copies, scans, faxes or runs any other job that is not a print job. If the job list cannot be read, a note is printed and the reset is still sent; it may then end any job, copies, scans and faxes included.
+2. `cancel-connecting`: disables HP web services with a `PUT` of the writable fields to `/ePrint/ePrintConfigDyn.xml`, then checks that they are off. On tested printers this sets `RegistrationState=unregistered` and clears the HP Connected / Instant Ink panel warning without touching the local print queue. The script cannot register the printer again, so it acts only if the state read before the reset clearly says not connected, or the subscription shows a warning. It leaves them alone if any part of the state is not reported.
+3. `experimental-clear-jobs`: cancels print jobs that were `Processing` before the reset and still are, through HP's `/Jobs/JobList/{id}` API. If one remains and no other job is running, it sends a second reset. Jobs of any other category, or with none, are named and left alone.
+
+It exits 1 if a step failed, which includes state that could not be read. `--plain` names each failed step as `repair_failed=STEP`, and each step left out as `repair_skipped=STEP` with a `repair_skipped_reason`. `lucky.sh` runs it with `--only-if-stuck JOBS`: it then looks again right before it resets the printer, turns off web services or cancels each job, and leaves that step, or the rest of it, out unless the printer is still stuck or degraded, both job lists can be read, and the print jobs are the ones `lucky.sh` saw. If it holds back it says why, and exits 1 only if a fault remains. A job that starts between that last look and the change can still be lost.
+
+If you interrupt it, it says which steps were done and which were not.
 
 ## What It Surfaces
 

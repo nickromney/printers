@@ -148,7 +148,7 @@ EOF
 
 @test "plain print_engine_health is stuck when IPP reports a full spool" {
   set_mock_state status_mode ready
-  set_mock_state ipp_mode spool-full
+  set_mock_state ipp_mode spool-full-no-jobs
 
   run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
 
@@ -156,12 +156,153 @@ EOF
   assert_output_contains "$output" "print_engine_health=stuck"
 }
 
-@test "plain print_engine_health is healthy when only IPP status can be read" {
+@test "plain print_engine_health is unknown when only IPP status can be read" {
   printf '#!/usr/bin/env bash\nexit 7\n' > "${MOCK_BIN}/curl"
 
   run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
 
   [ "$status" -eq 0 ]
-  assert_output_contains "$output" "print_engine_health=healthy"
+  assert_output_contains "$output" "print_engine_health=unknown"
+  assert_output_contains "$output" "print_engine_detail=could not read the printer's job list"
   assert_output_contains "$output" "status_category=unknown"
+}
+
+# The job list request gets HTTP code $1 and the body $2.
+print_engine_health_without_job_list() {
+  [ -e "${MOCK_BIN}/curl.mock" ] || mv "${MOCK_BIN}/curl" "${MOCK_BIN}/curl.mock"
+  printf '#!/usr/bin/env bash\ncase "$*" in *http_code*/Jobs/JobList) printf %s ;; */Jobs/JobList) printf "%s" ;; *) exec "$0.mock" "$@" ;; esac\n' "$1" "$2" > "${MOCK_BIN}/curl"
+  chmod +x "${MOCK_BIN}/curl"
+  "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain | sed -n 's/^print_engine_health=//p'
+}
+
+@test "a printer without a job list page can still be healthy" {
+  set_mock_state status_mode ready
+
+  for body in "" "<html><title>Not Found</title></html>"; do
+    [ "$(print_engine_health_without_job_list 404 "$body")" = "healthy" ]
+    [ "$(print_engine_health_without_job_list 302 "$body")" = "healthy" ]
+  done
+}
+
+@test "a job list that could not be read is unknown, with or without an error page" {
+  set_mock_state status_mode ready
+
+  # After a 200 the page exists, so the first request timed out.
+  for code in 503 000 200; do
+    [ "$(print_engine_health_without_job_list "$code" "")" = "unknown" ]
+  done
+  [ "$(print_engine_health_without_job_list 503 "<html><title>Service Unavailable</title></html>")" = "unknown" ]
+}
+
+# ---- a job in progress is not a stuck job ----
+
+# Serve get-jobs from FILE, and everything else from the usual stand-in.
+set_mock_ipp_jobs() {
+  mv "${MOCK_BIN}/ipptool" "${MOCK_BIN}/ipptool.mock"
+  cat > "${MOCK_BIN}/ipptool" <<MOCK
+#!/usr/bin/env bash
+case "\$*" in *get-jobs.test) cat "$1" ;; *) exec "\$0.mock" "\$@" ;; esac
+MOCK
+  chmod +x "${MOCK_BIN}/ipptool"
+}
+
+# The layout ipptool -tv prints: the request, then groups split by separators.
+write_ipp_jobs() {
+  cat > "${MOCK_STATE_DIR}/ipp-jobs.txt" <<'OUT'
+"/usr/share/cups/ipptool/get-jobs.test":
+    Get-Jobs:
+        attributes-charset (charset) = utf-8
+        attributes-natural-language (naturalLanguage) = en
+        printer-uri (uri) = ipp://192.0.2.25/ipp/print
+        requested-attributes (1setOf keyword) = job-id,job-uri,job-state,job-state-reasons,job-name,job-impressions
+    Get pending jobs                                                     [PASS]
+        RECEIVED: 412 bytes in response
+        status-code = successful-ok (successful-ok)
+        attributes-charset (charset) = utf-8
+        attributes-natural-language (naturalLanguage) = en
+        -- separator --
+        job-impressions (integer) = 3
+        job-impressions-completed (integer) = 1
+        job-id (integer) = 42
+        job-state (enum) = processing
+        job-state-reasons (keyword) = job-printing
+        job-name (nameWithoutLanguage) = a = b.pdf
+        -- separator --
+        job-id (integer) = 43
+        job-state (enum) = pending
+        job-state-reasons (keyword) = none
+        job-name (nameWithoutLanguage) = second.pdf
+OUT
+}
+
+@test "every IPP job is read, in any attribute order and without impression counts" {
+  write_ipp_jobs
+  set_mock_ipp_jobs "${MOCK_STATE_DIR}/ipp-jobs.txt"
+
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25
+
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" "IPP jobs:
+job-id=42 job-name=a = b.pdf job-state=processing reasons=job-printing impressions=1/3
+job-id=43 job-name=second.pdf job-state=pending reasons=none impressions=unknown/unknown
+"
+}
+
+@test "a job that IPP shows printing is not stuck, even without impression counts" {
+  write_ipp_jobs
+  sed -i.bak '/job-impressions.*(integer)/d' "${MOCK_STATE_DIR}/ipp-jobs.txt"
+  set_mock_ipp_jobs "${MOCK_STATE_DIR}/ipp-jobs.txt"
+  set_mock_state job_list_mode processing
+  set_mock_state status_mode ready
+
+  run "$LUCKY_UNDER_TEST"
+
+  [ "$status" -eq 0 ]
+  assert_output_not_contains "$output" "Found a problem"
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+}
+
+@test "a processing job is not called stuck unless IPP says the printer is idle" {
+  set_mock_state job_list_mode processing
+  set_mock_state ipp_state processing
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+  assert_output_not_contains "$output" "print_engine_health=stuck"
+
+  printf '#!/usr/bin/env bash\necho "ipptool: Unable to connect" >&2\nexit 1\n' > "${MOCK_BIN}/ipptool"
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+  assert_output_not_contains "$output" "print_engine_health=stuck"
+}
+
+@test "a copy being made at the printer is not a stuck print job" {
+  set_mock_state job_list_mode processing
+  sed -i.bak 's#<j:JobCategory>Print<#<j:JobCategory>Copy<#' "${MOCK_BIN}/curl"
+
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+
+  assert_output_not_contains "$output" "print_engine_health=stuck"
+}
+
+@test "a full spool is stuck when it is one of several reasons" {
+  set_mock_state status_mode ready
+  set_mock_state ipp_mode spool-full-no-jobs
+  sed -i.bak 's/reasons="spool-area-full-report"/reasons="media-low-warning,spool-area-full-report"/' "${MOCK_BIN}/ipptool"
+
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+
+  assert_output_contains "$output" "print_engine_health=stuck"
+}
+
+@test "mac_queue_health is unknown for a queue CUPS does not know" {
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --queue Typo --plain
+
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" "mac_queue_health=unknown"
+}
+
+@test "an enabled queue with disabled in its name is healthy" {
+  sed -i.bak 's/HP_Test_Series__ABC123_/HP_disabled_access/g' "${MOCK_BIN}/lpstat"
+
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+
+  assert_output_contains "$output" "mac_queue_health=healthy"
 }

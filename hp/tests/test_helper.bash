@@ -29,6 +29,7 @@ setup_mock_printer_env() {
 
   export PATH="$MOCK_BIN:$BASE_PATH"
   export MOCK_PRINTER_STATE_DIR="$MOCK_STATE_DIR"
+  export HP_STUCK_RECHECK_SECONDS=0
   export CUPS_ERROR_LOG_PATH="${MOCK_STATE_DIR}/cups-error.log"
 
   : > "$CUPS_ERROR_LOG_PATH"
@@ -215,6 +216,7 @@ OUT
     fi
     ;;
   */get-jobs.test)
+    printf '        status-code = successful-ok (successful-ok)\n'
     if [ "$mode" = "spool-full" ]; then
       cat <<OUT
     job-id (integer) = 42

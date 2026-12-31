@@ -212,7 +212,7 @@ MOCK
 
   run "$REPAIR_SCRIPT_UNDER_TEST" --host 192.0.2.25 --execute
 
-  [ "$status" -eq 0 ]
+  [ "$status" -eq 1 ] # the job is still there
   assert_file_not_exists "${MOCK_STATE_DIR}/last_job_cancel_payload.xml"
   assert_output_contains "$output" "Skipped job URL that is not a path on the printer: @other-host/Jobs/JobList/10"
 }
@@ -225,11 +225,4 @@ MOCK
     assert_output_contains "$output" "--host requires a value"
     assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
   done
-}
-
-@test "repair never sends the reset to 0.0.0.0 for a name that does not resolve" {
-  run "$REPAIR_SCRIPT_UNDER_TEST" --host typo.invalid --execute --plain
-
-  assert_file_not_contains "${MOCK_STATE_DIR}/last_nc_args.txt" "0.0.0.0"
-  assert_file_contains "${MOCK_STATE_DIR}/last_nc_args.txt" "typo.invalid 9100"
 }

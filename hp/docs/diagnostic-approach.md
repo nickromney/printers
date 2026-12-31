@@ -78,7 +78,7 @@ flowchart TD
     E --> F["Re-check ProductStatusDyn for ready with an empty alert table"]
 ```
 
-The repair script includes a guarded `--execute`/`--fix` path for the full repair recipe. When the printer is stuck on an HP Connected or Instant Ink panel state, the recipe may send writable fields to `/ePrint/ePrintConfigDyn.xml`:
+The repair script includes a guarded `--execute`/`--fix` path for the full repair recipe. When the printer is stuck on an HP Connected or Instant Ink panel state, the recipe sends writable fields to `/ePrint/ePrintConfigDyn.xml`:
 
 - `EmailService=disabled`
 - `SipService=disabled`
@@ -86,6 +86,8 @@ The repair script includes a guarded `--execute`/`--fix` path for the full repai
 - `RegistrationState=unregistered`
 - `XMPPConnectionState=disconnected`
 - `BeaconState=disabled`
+
+It decides this from the state read before the reset, because a reset may drop the connection for a moment. It leaves web services alone when they are connected with no subscription warning, already disabled, or not clearly reported.
 
 That keeps the local printing path available while turning off HP web services on the printer.
 

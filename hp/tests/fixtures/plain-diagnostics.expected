@@ -3,6 +3,7 @@ queue=HP_Test_Series__ABC123_
 host=192.0.2.25
 ipv4=192.0.2.25
 print_engine_health=degraded
+print_engine_detail=hidden HP error log is non-empty
 cloud_health=degraded
 mac_queue_health=healthy
 status_category=ready

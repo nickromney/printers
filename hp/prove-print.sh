@@ -84,7 +84,7 @@ discover_host() {
   device_uri="$(device_uri_for_queue "$(lpstat -p -d -v 2>/dev/null || true)" "$QUEUE")"
   service_name="$(bonjour_service_name "$device_uri")"
   if [ -n "$service_name" ] && have dns-sd; then
-    HOST="$(host_from_dnssd_lookup "$(dnssd_lookup_service "$TIMEOUT_SECONDS" "$service_name")")"
+    HOST="$(host_from_dnssd_lookup "$(dnssd_lookup_service "$TIMEOUT_SECONDS" "$device_uri")")"
   fi
   if [ -z "$HOST" ]; then
     HOST="$(host_from_ipp_uri "$device_uri")"
@@ -218,7 +218,7 @@ main() {
   if [ -z "$QUEUE" ] && [ -n "$HOST" ]; then
     QUEUE="$(queue_for_host "$HOST" "$TIMEOUT_SECONDS")" || exit $?
   fi
-  [ -n "$QUEUE" ] || QUEUE="$(detect_default_queue)"
+  [ -n "$QUEUE" ] || QUEUE="$(default_queue)" || exit $?
   [ -n "$QUEUE" ] || die "No CUPS printer queue found. Use --queue or connect a printer."
   [ -n "$HOST" ] || discover_host
 

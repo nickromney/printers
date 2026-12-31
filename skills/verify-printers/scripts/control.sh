@@ -67,7 +67,7 @@ cmd_cleanup() {
 vk_verify_recipes() {
   cmd_diagnose
   vk_expect_contains "$EVIDENCE/diagnostics.txt" "command=diagnose"
-  grep -E -q '^print_engine_health=(stuck|active|degraded|unknown|healthy)$' "$EVIDENCE/diagnostics.txt" || {
+  grep -E -q '^print_engine_health=(stuck|active|degraded|needs-attention|unknown|healthy)$' "$EVIDENCE/diagnostics.txt" || {
     vk_fail "print_engine_health is missing or has an unexpected value; see $EVIDENCE/diagnostics.txt"
     return 1
   }
