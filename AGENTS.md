@@ -11,7 +11,7 @@
 
 ## Hazards
 
-- `./hp/repair.sh --execute` may reset the device, clear stuck jobs and disable ePrint. `repair.sh` prints help unless given `--execute` or `--fix`.
+- `./hp/repair.sh --execute` resets the device, which also ends a job that is printing normally, and may clear stuck jobs and disable ePrint, which it cannot turn back on. If the job list cannot be read, the reset may end any job, copies, scans and faxes included. `repair.sh` prints help unless given `--execute` or `--fix`.
 - `./hp/lucky.sh` and `hp/prove-print.sh` send physical print jobs that consume paper and ink.
 - `--save-raw` writes unmodified device responses to timestamped directories.
 - Reachability and queue acceptance are not proof that a page printed.

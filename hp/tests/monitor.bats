@@ -65,8 +65,8 @@ case "$*" in
     count="$(cat "${state_dir}/joblist_reads" 2>/dev/null || printf 0)"
     count=$((count + 1))
     printf '%s\n' "$count" > "${state_dir}/joblist_reads"
-    # Report read + first monitor sample see the job; later samples do not.
-    [ "$count" -le 2 ] || printf 'empty\n' > "${state_dir}/job_list_mode"
+    # Report read, its second look + first monitor sample see the job; later samples do not.
+    [ "$count" -le 3 ] || printf 'empty\n' > "${state_dir}/job_list_mode"
     ;;
 esac
 exec "$(dirname "$0")/curl-real" "$@"

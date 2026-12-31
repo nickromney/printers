@@ -148,7 +148,7 @@ EOF
 
   run "$LUCKY_UNDER_TEST" --host 192.0.2.25
 
-  [ "$status" -eq 0 ]
+  [ "$status" -eq 1 ]
   assert_output_contains "$output" "Repair attempted."
   assert_output_not_contains "$output" "The printer should be ready now."
   [ -f "${MOCK_STATE_DIR}/last_lp_file.ps" ]
@@ -175,7 +175,7 @@ EOF
 
 @test "lucky runs repair when IPP reports a full spool" {
   set_mock_state status_mode ready
-  set_mock_state ipp_mode spool-full
+  set_mock_state ipp_mode spool-full-no-jobs
 
   run "$LUCKY_UNDER_TEST" --host 192.0.2.25
 

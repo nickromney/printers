@@ -41,21 +41,21 @@ have() {
 }
 
 url_decode() {
-  local data="${1//+/ }"
-  printf '%b' "${data//%/\\x}"
+  printf '%b' "${1//%/\\x}"
 }
 
 # Run a command for at most SECONDS, then print whatever it wrote.
-run_for_seconds() {
-  local seconds="$1"
+# A subshell with its own trap: background commands ignore Ctrl-C, and callers
+# use $(...), where the script's own trap does not apply.
+run_for_seconds() (
+  seconds="$1"
   shift
+  pid=""
+  tmp=""
+  waited=0
 
-  local tmp
-  local pid
-  local waited=0
-
+  trap '[ -z "$pid" ] || kill "$pid" 2>/dev/null; rm -f "$tmp"' EXIT
   tmp="$(mktemp)"
-  register_temp_file "$tmp"
   "$@" >"$tmp" 2>&1 &
   pid="$!"
 
@@ -67,9 +67,10 @@ run_for_seconds() {
   kill "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
 
+  pid=""
+
   cat "$tmp"
-  rm -f "$tmp"
-}
+)
 
 extract_ipptool_value() {
   local raw="$1"
@@ -88,15 +89,27 @@ ipp_query() {
   ipptool -T 10 -tv "ipp://$host/ipp/print" "/usr/share/cups/ipptool/$test_name.test" 2>&1 || true
 }
 
-# The system default queue, else the first queue lpstat lists.
-detect_default_queue() {
+# The system default queue, else every queue lpstat lists.
+default_queue_candidates() {
   local queue
 
   queue="$(lpstat -d 2>/dev/null | sed -n 's/^system default destination: //p' | head -n 1)"
-  if [ -z "$queue" ]; then
-    queue="$(lpstat -p 2>/dev/null | awk '/^printer / { print $2; exit }')"
+  if [ -n "$queue" ]; then
+    printf '%s\n' "$queue"
+  else
+    lpstat -p 2>/dev/null | awk '/^printer / { print $2 }'
   fi
-  printf '%s' "$queue"
+}
+
+# Prints the default queue, else the only one. With several, says so and fails.
+default_queue() {
+  local queues
+
+  queues="$(default_queue_candidates)"
+  case "$queues" in
+    *$'\n'*) usage_error "This Mac has several print queues and no default: ${queues//$'\n'/ }. Pass --queue NAME." ;;
+  esac
+  printf '%s' "$queues"
 }
 
 device_uri_for_queue() {
@@ -106,26 +119,35 @@ device_uri_for_queue() {
   printf '%s\n' "$overview" | awk -v q="$queue" '$1 == "device" && $3 == (q ":") { sub(/^device for [^:]+: /, ""); print; exit }'
 }
 
-bonjour_service_name() {
-  local device_uri="$1"
-  local name
+# Prints "NAME._TYPE", still encoded, from SCHEME://NAME._TYPE._tcp.local./...
+# TYPE is ipps or ipp for AirPrint queues, else e.g. pdl-datastream or printer.
+bonjour_service() {
+  local service
 
-  case "$device_uri" in
-    dnssd://*) ;;
+  case "$1" in
+    *://*._tcp.*) ;;
     *) return 0 ;;
   esac
 
-  name="${device_uri#dnssd://}"
-  name="${name%%._ipp._tcp.local.*}"
-  url_decode "$name"
+  service="${1#*://}"
+  printf '%s' "${service%%._tcp.*}"
+}
+
+bonjour_service_name() {
+  local service
+
+  service="$(bonjour_service "$1")"
+  url_decode "${service%.*}"
 }
 
 # Prints the dns-sd lookup transcript; the host is the last "reached at" line.
 dnssd_lookup_service() {
   local timeout="$1"
-  local service="$2"
+  local device_uri="$2"
+  local service
 
-  run_for_seconds "$timeout" dns-sd -L "$service" _ipp._tcp local.
+  service="$(bonjour_service "$device_uri")"
+  run_for_seconds "$timeout" dns-sd -L "$(url_decode "${service%.*}")" "${service##*.}._tcp" local.
 }
 
 host_from_dnssd_lookup() {
@@ -136,12 +158,18 @@ host_from_dnssd_lookup() {
 }
 
 host_from_ipp_uri() {
+  [ -z "$(bonjour_service "$1")" ] || return 0
   printf '%s\n' "$1" | sed -En 's#^ipps?://([^/:?]*).*#\1#p' | head -n 1
 }
 
 # For a name that does not resolve, dns-sd -G prints 0.0.0.0 and "No Such Record".
 first_ipv4() {
   printf '%s\n' "$1" | grep -v 'No Such Record' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | grep -vx '0\.0\.0\.0' | head -n 1
+}
+
+# True when a dns-sd -G transcript holds any address, IPv4 or IPv6.
+found_address() {
+  printf '%s\n' "$1" | grep ' Add ' | grep -qv 'No Such Record'
 }
 
 is_ipv4() {
@@ -158,7 +186,7 @@ host_for_device_uri() {
   if [ -z "$service_name" ]; then
     printf '%s\n' "$device_uri" | sed -En 's#^(ipps?|https?|socket|lpd)://([^/@]*@)?([^/:?]*).*#\3#p'
   elif have dns-sd; then
-    host_from_dnssd_lookup "$(dnssd_lookup_service "$timeout" "$service_name")"
+    host_from_dnssd_lookup "$(dnssd_lookup_service "$timeout" "$device_uri")"
   fi
 }
 

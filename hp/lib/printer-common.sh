@@ -27,10 +27,22 @@ CANCEL_CONNECTING=0
 
 RESOLVED_IP=""
 ENDPOINT_HOST=""
+HOST_NOT_FOUND=0
 RESET_TIMESTAMP=""
+REPAIR_STEPS="soft-reset-pjl cancel-connecting experimental-clear-jobs"
+REPAIR_STEP=""
+REPAIR_STEPS_FINISHED=""
+REPAIR_FAILURES=""
+REPAIR_SKIPPED=""
+BEFORE_JOB_LIST_XML=""
+ONLY_IF_STUCK=""
+HOLD_BACK_REASON=""
+STILL_WRONG=0
+STUCK_RECHECK_SECONDS="${HP_STUCK_RECHECK_SECONDS:-5}"
 
 CANCEL_CONNECTING_TIMESTAMP=""
 CANCEL_CONNECTING_HTTP_CODE=""
+CANCEL_CONNECTING_NOT_SENT=""
 CANCEL_CONNECTING_PRE_CONFIG_XML=""
 CANCEL_CONNECTING_POST_CONFIG_XML=""
 CANCEL_CONNECTING_PRE_STATUS_XML=""
@@ -153,9 +165,21 @@ Shared options:
 
 Repair recipe:
   --execute, --fix      Run the full best-effort repair recipe.
-                        The full recipe may clear stuck jobs, send a soft PJL
-                        reset, or disable HP web services as needed for the
-                        detected fault.
+                        Sends a soft PJL reset, disables HP web services if
+                        the printer clearly reports them as not connected, and
+                        cancels print jobs that were processing before the
+                        reset and still are. This also ends a job that is
+                        printing normally. Leaves the printer unreset while it
+                        copies, scans or faxes. If the job list cannot be read,
+                        the reset is still sent and may end any job, copies,
+                        scans and faxes included. Exits 1 if a step failed.
+  --only-if-stuck JOBS  Used by lucky.sh. Look again right before a change, and
+                        change nothing unless the printer is still stuck or
+                        degraded and its print jobs are still JOBS, as listed
+                        by processing_print_jobs in diagnostics.sh --plain, or
+                        "none". Exits 1 if it holds back and a fault remains.
+                        A job that starts between the last look and the change,
+                        a moment later, can still be lost.
 
 Other:
   -h, --help            Show this help text.
@@ -282,16 +306,15 @@ send_eprint_disable_put() {
 }
 
 # Run a PUT sender with a temp response file; prints "http_code<TAB>body".
-put_with_response() {
-  local response_file http_code body
-
+# A subshell, so that its trap removes the file even when interrupted.
+put_with_response() (
+  response_file=""
+  trap 'rm -f "$response_file"' EXIT
   response_file="$(mktemp)"
-  register_temp_file "$response_file"
   http_code="$("$@" "$response_file" 2>&1 || true)"
   body="$(cat "$response_file" 2>/dev/null || true)"
-  rm -f "$response_file"
   printf '%s\t%s' "$http_code" "$body"
-}
+)
 
 save_raw() {
   local name="$1"
@@ -313,6 +336,10 @@ fetch_url() {
   fi
 
   curl -sS --max-time 10 "http://$ENDPOINT_HOST$path" 2>/dev/null
+}
+
+http_status() {
+  curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "http://$ENDPOINT_HOST$1" 2>/dev/null
 }
 
 # Fetch each VARIABLE|path|raw-name row into VARIABLE, saving raw captures.
@@ -431,13 +458,15 @@ filter_lines_by_age() {
     );
     my ($pattern, $format) = @{ $formats{$ENV{FILTER_MODE}} };
     my $limit = ($ENV{FILTER_HOURS} || 24) * 3600;
+    # lpstat prints local time; the CUPS log carries its own offset.
+    my $clock = $ENV{FILTER_MODE} eq "jobs" ? localtime : gmtime;
     my $want_recent = $ENV{FILTER_WHEN} eq "recent";
     my $now = time;
 
     while (my $line = <STDIN>) {
       chomp $line;
       next unless $line =~ $pattern;
-      my $ts = eval { Time::Piece->strptime($1, $format)->epoch };
+      my $ts = eval { $clock->strptime($1, $format)->epoch };
       next if !defined $ts;
       my $is_recent = ($now - $ts) <= $limit;
       print "$line\n" if $is_recent == $want_recent;
@@ -466,42 +495,45 @@ extract_product_error_log() {
   '
 }
 
+# ipptool prints "-- separator --" between jobs. Printers choose the attribute
+# order and may leave the impression counts out.
 extract_jobs_summary() {
   local raw="$1"
 
   printf '%s\n' "$raw" | awk '
-    /job-id \(integer\) = / {
-      sub(/.*= /, "")
-      job_id = $0
-    }
-    /job-name \(/ {
-      sub(/.*= /, "")
-      job_name = $0
-    }
-    /job-state \(enum\) = / {
-      sub(/.*= /, "")
-      job_state = $0
-    }
-    /job-state-reasons/ {
-      sub(/.*= /, "")
-      job_reasons = $0
-    }
-    /job-impressions-completed \(integer\) = / {
-      sub(/.*= /, "")
-      impressions_completed = $0
-    }
-    /job-impressions \(integer\) = / {
-      sub(/.*= /, "")
-      impressions_total = $0
+    function finish_job() {
       if (job_id != "") {
         printf "job-id=%s job-name=%s job-state=%s reasons=%s impressions=%s/%s\n", job_id, job_name, job_state, job_reasons, impressions_completed, impressions_total
-        job_id = ""
-        job_name = ""
-        job_state = ""
-        job_reasons = ""
-        impressions_completed = ""
-        impressions_total = ""
       }
+      job_id = job_name = job_state = job_reasons = ""
+      impressions_completed = impressions_total = "unknown"
+    }
+    BEGIN { finish_job() }
+    END { finish_job() }
+    /^[[:space:]]*-- separator --/ { finish_job() }
+    /^[[:space:]]*job-id \(integer\) = / {
+      sub(/^[^=]*= /, "")
+      job_id = $0
+    }
+    /^[[:space:]]*job-name \(/ {
+      sub(/^[^=]*= /, "")
+      job_name = $0
+    }
+    /^[[:space:]]*job-state \(enum\) = / {
+      sub(/^[^=]*= /, "")
+      job_state = $0
+    }
+    /^[[:space:]]*job-state-reasons/ {
+      sub(/^[^=]*= /, "")
+      job_reasons = $0
+    }
+    /^[[:space:]]*job-impressions-completed \(integer\) = / {
+      sub(/^[^=]*= /, "")
+      impressions_completed = $0
+    }
+    /^[[:space:]]*job-impressions \(integer\) = / {
+      sub(/^[^=]*= /, "")
+      impressions_total = $0
     }
   '
 }
@@ -513,9 +545,25 @@ count_matching_lines() {
   printf '%s\n' "$text" | awk -v re="$pattern" '$0 ~ re { count++ } END { print count + 0 }'
 }
 
-extract_processing_hp_job_urls() {
+# Only print jobs: a copy, scan or fax is somebody's work at the printer.
+extract_processing_print_job_urls() {
   extract_hp_job_list_summary "$1" \
-    | awk '/ state=Processing / { sub(/^job-url=/, ""); sub(/ .*/, ""); print }'
+    | awk '/ category=Print state=Processing / { sub(/^job-url=/, ""); sub(/ .*/, ""); print }'
+}
+
+# Prints "URL (CATEGORY)" for every other processing job, comma-separated.
+name_other_processing_jobs() {
+  extract_hp_job_list_summary "$1" | awk '
+    / state=Processing / && !/ category=Print / {
+      url = category = $0
+      sub(/^job-url=/, "", url)
+      sub(/ category=.*/, "", url)
+      sub(/.* category=/, "", category)
+      sub(/ state=.*/, "", category)
+      printf "%s%s (%s)", separator, url, (category == "" ? "no category" : category)
+      separator = ", "
+    }
+  '
 }
 
 extract_hp_job_list_summary() {
@@ -695,6 +743,10 @@ set_value_option() {
     --timeout) TIMEOUT_SECONDS="$2" ;;
     --interval) MONITOR_INTERVAL="$2" ;;
     --samples) MONITOR_SAMPLES="$2" ;;
+    --only-if-stuck)
+      ONLY_IF_STUCK="$2"
+      [ "$COMMAND" = "repair" ] || set_parse_error "repair actions are available in repair.sh"
+      ;;
   esac
 }
 
@@ -721,7 +773,7 @@ parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       diagnose|repair) handle_subcommand "$1" ;;
-      --queue|--host|--community|--output-dir|--timeout|--interval|--samples)
+      --queue|--host|--community|--output-dir|--timeout|--interval|--samples|--only-if-stuck)
         if is_blank "${2:-}"; then
           set_parse_error "$1 requires a value"
         else
@@ -759,7 +811,8 @@ exit_early_for_help_or_errors() {
 collect_cups_state() {
   CUPS_OVERVIEW="$(lpstat -p -d -v 2>/dev/null || true)"
   QUEUE_DETAIL="$(lpstat -l -p "$QUEUE" 2>/dev/null || true)"
-  ALL_JOBS="$(lpstat -W all -o "$QUEUE" 2>/dev/null || true)"
+  # Job dates follow the locale; filter_lines_by_age reads the C form.
+  ALL_JOBS="$(LC_ALL=C lpstat -W all -o "$QUEUE" 2>/dev/null || true)"
   RECENT_JOBS="$(filter_lines_by_age jobs recent 24 "$ALL_JOBS")"
   OLDER_JOBS="$(filter_lines_by_age jobs older 24 "$ALL_JOBS" | tail -n 10)"
 
@@ -778,7 +831,7 @@ resolve_printer_host() {
   local lookup resolve
 
   if [ -z "$HOST" ] && [ -n "$SERVICE_NAME" ] && have dns-sd; then
-    lookup="$(dnssd_lookup_service "$TIMEOUT_SECONDS" "$SERVICE_NAME")"
+    lookup="$(dnssd_lookup_service "$TIMEOUT_SECONDS" "$DEVICE_URI")"
     HOST="$(host_from_dnssd_lookup "$lookup")"
     save_raw "04-dnssd-lookup.txt" "$lookup"
   fi
@@ -788,11 +841,13 @@ resolve_printer_host() {
   if [ -n "$HOST" ] && have dns-sd; then
     resolve="$(run_for_seconds "$TIMEOUT_SECONDS" dns-sd -G v4v6 "$HOST")"
     RESOLVED_IP="$(first_ipv4 "$resolve")"
+    found_address "$resolve" || HOST_NOT_FOUND=1
     save_raw "05-dnssd-resolve.txt" "$resolve"
   fi
 
   if [ -z "$RESOLVED_IP" ] && is_ipv4 "$HOST"; then
     RESOLVED_IP="$HOST"
+    HOST_NOT_FOUND=0
   fi
 
   ENDPOINT_HOST="${RESOLVED_IP:-$HOST}"
@@ -800,17 +855,44 @@ resolve_printer_host() {
 
 require_endpoint_host() {
   [ -n "$ENDPOINT_HOST" ] || die "the repair recipe requires a resolved printer host"
+  [ "$HOST_NOT_FOUND" -eq 0 ] || die "No address was found for $HOST, so nothing was repaired. Check the name and that the printer is on."
+}
+
+repair_step_failed() {
+  REPAIR_FAILURES="${REPAIR_FAILURES}$1"$'\n'
+  warn "Repair step failed: $1 ($2)"
+}
+
+repair_step_skipped() {
+  REPAIR_SKIPPED="${REPAIR_SKIPPED}$1: $2"$'\n'
+  printf 'NOTE: Repair step left out: %s\n' "$1: $2" >&2
+}
+
+# Prints why STEP was left out, or nothing.
+skip_reason() {
+  printf '%s' "$REPAIR_SKIPPED" | sed -n "s/^$1: //p"
 }
 
 # ---- repair recipe ----
 
 run_soft_reset() {
-  local result
+  local result other_jobs
 
-  require_endpoint_host
+  other_jobs="$(name_other_processing_jobs "$BEFORE_JOB_LIST_XML")"
+  if [ -n "$other_jobs" ]; then
+    repair_step_skipped soft-reset-pjl "the printer is busy with a job that is not a print job: $other_jobs"
+    return 0
+  fi
+
+  job_list_was_read "$BEFORE_JOB_LIST_XML" ||
+    printf 'NOTE: The job list could not be read, so the reset may end any job in progress, copies, scans and faxes included.\n' >&2
+
   RESET_TIMESTAMP="$(now_stamp)"
-  result="$(send_soft_reset_pjl "$ENDPOINT_HOST" 2>&1 || true)"
-  save_raw "07-soft-reset-pjl.txt" "timestamp=$RESET_TIMESTAMP
+  if ! result="$(send_soft_reset_pjl "$ENDPOINT_HOST" 2>&1)"; then
+    RESET_TIMESTAMP=""
+    repair_step_failed soft-reset-pjl "${result:-no connection to $ENDPOINT_HOST port 9100}"
+  fi
+  save_raw "07-soft-reset-pjl.txt" "timestamp=${RESET_TIMESTAMP:-not sent}
 target=$ENDPOINT_HOST
 $result"
 }
@@ -825,19 +907,68 @@ CANCEL_CONNECTING_${phase}_SUBSCRIPTION_XML|/ConsumableSubscription/Info|
 "
 }
 
+# Set the EPRINT_* fields from one reading of ePrintConfigDyn.xml.
+read_eprint_state() {
+  # shellcheck disable=SC2034 # read by extract_fields, by name
+  EPRINT_CONFIG_XML="$1"
+  extract_fields "$(printf '%s\n' "$HP_FIELDS" | grep '|EPRINT_CONFIG_XML|')"
+}
+
+subscription_has_warning() {
+  case "$(extract_tag_value "$CANCEL_CONNECTING_PRE_SUBSCRIPTION_XML" "cs:Status")" in
+    *Warning*) return 0 ;;
+  esac
+  return 1
+}
+
+# Prints why HP web services should be left as they are, or nothing.
+# Turning them off unregisters the printer, which this script cannot undo.
+reason_to_keep_web_services() {
+  if eprint_services_disabled; then
+    printf 'they are already disabled'
+  elif ! eprint_state_is_clear; then
+    printf 'their state is not clear (registration %s, XMPP %s, signaling %s)' \
+      "${EPRINT_REGISTRATION_STATE:-not reported}" "${EPRINT_XMPP_STATE:-not reported}" "${EPRINT_SIGNALING_STATE:-not reported}"
+  elif eprint_fully_connected && ! subscription_has_warning; then
+    printf 'they are connected'
+  fi
+}
+
+# A reading taken after the reset may only show the reset, so take it before.
+read_state_before_repair() {
+  BEFORE_JOB_LIST_XML="$(fetch_url "/Jobs/JobList" || true)"
+  fetch_cancel_connecting_snapshot PRE
+  read_eprint_state "$CANCEL_CONNECTING_PRE_CONFIG_XML"
+
+  if eprint_state_reported; then
+    CANCEL_CONNECTING_NOT_SENT="$(reason_to_keep_web_services)"
+  elif [ "$(http_status "/ePrint/ePrintConfigDyn.xml")" = "404" ]; then
+    CANCEL_CONNECTING_NOT_SENT="the printer has no web services page"
+  else
+    CANCEL_CONNECTING_NOT_SENT="their state could not be read"
+  fi
+}
+
 run_cancel_connecting() {
   local put_result response
 
-  require_endpoint_host
-  CANCEL_CONNECTING_TIMESTAMP="$(now_stamp)"
-  fetch_cancel_connecting_snapshot PRE
+  if [ "$CANCEL_CONNECTING_NOT_SENT" = "their state could not be read" ]; then
+    repair_step_failed cancel-connecting "$CANCEL_CONNECTING_NOT_SENT"
+    return 0
+  elif [ -n "$CANCEL_CONNECTING_NOT_SENT" ]; then
+    repair_step_skipped cancel-connecting "$CANCEL_CONNECTING_NOT_SENT"
+    return 0
+  elif ! may_still_repair_after_change "$(extract_processing_print_job_urls "$BEFORE_JOB_LIST_XML")"; then
+    CANCEL_CONNECTING_NOT_SENT="$HOLD_BACK_REASON"
+    hold_back_step cancel-connecting
+    return 0
+  fi
 
+  CANCEL_CONNECTING_TIMESTAMP="$(now_stamp)"
   put_result="$(put_with_response send_eprint_disable_put "$ENDPOINT_HOST")"
   CANCEL_CONNECTING_HTTP_CODE="${put_result%%$'\t'*}"
   response="${put_result#*$'\t'}"
-
-  sleep 3
-  fetch_cancel_connecting_snapshot POST
+  check_web_services_disabled
 
   save_raw "52-cancel-connecting-pre-eprint-config.xml" "$CANCEL_CONNECTING_PRE_CONFIG_XML"
   save_raw "53-cancel-connecting-pre-product-status.xml" "$CANCEL_CONNECTING_PRE_STATUS_XML"
@@ -849,6 +980,23 @@ $response"
   save_raw "56-cancel-connecting-post-eprint-config.xml" "$CANCEL_CONNECTING_POST_CONFIG_XML"
   save_raw "57-cancel-connecting-post-product-status.xml" "$CANCEL_CONNECTING_POST_STATUS_XML"
   save_raw "58-cancel-connecting-post-subscription.xml" "$CANCEL_CONNECTING_POST_SUBSCRIPTION_XML"
+}
+
+# The printer may take a few seconds to act on the request.
+check_web_services_disabled() {
+  local _attempt
+
+  for _attempt in 1 2 3; do
+    sleep 3
+    fetch_cancel_connecting_snapshot POST
+    read_eprint_state "$CANCEL_CONNECTING_POST_CONFIG_XML"
+    ! eprint_services_disabled || return 0
+  done
+
+  case "$CANCEL_CONNECTING_HTTP_CODE" in
+    2[0-9][0-9]) repair_step_failed cancel-connecting "the printer accepted the request, but does not report the services as disabled" ;;
+    *) repair_step_failed cancel-connecting "the printer answered $CANCEL_CONNECTING_HTTP_CODE" ;;
+  esac
 }
 
 refresh_post_action_state() {
@@ -863,9 +1011,10 @@ refresh_post_action_state() {
   POST_ACTION_IPP_QUEUED="$(extract_ipptool_value "$POST_ACTION_IPP_RAW" "queued-job-count")"
 }
 
+# Fails if it stopped part way, because cancelling one job may set the next free.
 cancel_processing_jobs() {
   local job_urls="$1"
-  local job_url put_result
+  local job_url put_result last_cancelled=""
 
   while IFS= read -r job_url; do
     [ -n "$job_url" ] || continue
@@ -874,32 +1023,58 @@ cancel_processing_jobs() {
       EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Skipped job URL that is not a path on the printer: ${job_url}\n"
       continue
     fi
+    if [ -n "$last_cancelled" ] && ! may_still_repair_after_change "$job_urls"; then
+      HOLD_BACK_REASON="stopped after asking to cancel $last_cancelled: $HOLD_BACK_REASON"
+      return 1
+    fi
     put_result="$(put_with_response send_hp_job_cancel_put "$ENDPOINT_HOST" "$job_url")"
+    last_cancelled="$job_url"
     EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}PUT ${job_url} -> ${put_result%%$'\t'*}\n${put_result#*$'\t'}\n"
   done <<EOF
 $job_urls
 EOF
 }
 
+job_list_was_read() {
+  case "$1" in
+    *"<j:JobList"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Prints which of JOB_URLS the job list JOB_LIST still shows as processing.
+still_processing() {
+  local job_list="$1"
+  local job_urls="$2"
+
+  [ -n "$job_urls" ] || return 0
+  extract_processing_print_job_urls "$job_list" | grep -Fx -- "$job_urls"
+}
+
 run_clear_jobs() {
-  local job_urls soft_reset_output
+  local job_list before_urls job_urls other_jobs
 
-  require_endpoint_host
-  job_urls="$(extract_processing_hp_job_urls "$(fetch_url "/Jobs/JobList" || true)")"
+  job_list="$(fetch_url "/Jobs/JobList" || true)"
+  # A job that only started since the reset is the next in line, not a stuck one.
+  before_urls="$(extract_processing_print_job_urls "$BEFORE_JOB_LIST_XML")"
+  job_urls="$(still_processing "$job_list" "$before_urls")"
+  other_jobs="$(name_other_processing_jobs "$job_list")"
 
-  if [ -z "$job_urls" ]; then
-    EXPERIMENTAL_ACTION_LOG="No processing printer-side jobs found in /Jobs/JobList.\n"
-  else
+  if ! job_list_was_read "$BEFORE_JOB_LIST_XML" || ! job_list_was_read "$job_list"; then
+    EXPERIMENTAL_ACTION_LOG="Could not read /Jobs/JobList, so no jobs were cleared.\n"
+    repair_step_failed experimental-clear-jobs "could not read /Jobs/JobList"
+  elif [ -n "$job_urls" ]; then
     EXPERIMENTAL_ACTION_LOG="Found processing jobs:\n${job_urls}\n"
-    cancel_processing_jobs "$job_urls"
-    refresh_post_action_state
-
-    if printf '%s\n' "$POST_ACTION_JOB_LIST_SUMMARY" | grep -q ' state=Processing'; then
-      soft_reset_output="$(send_soft_reset_pjl "$ENDPOINT_HOST" 2>&1 || true)"
-      EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Fallback soft PJL reset sent\n${soft_reset_output}\n"
-      refresh_post_action_state
-    fi
+    clear_stuck_jobs "$job_urls"
+  elif [ -n "$before_urls" ]; then
+    EXPERIMENTAL_ACTION_LOG="No job was left to clear after the reset.\n"
+  elif [ -n "$other_jobs" ]; then
+    EXPERIMENTAL_ACTION_LOG="No processing print jobs found in /Jobs/JobList.\n"
+    repair_step_skipped experimental-clear-jobs "not a print job: $other_jobs"
+  else
+    EXPERIMENTAL_ACTION_LOG="No processing printer-side jobs found in /Jobs/JobList.\n"
   fi
+  [ -z "$other_jobs" ] || EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Left alone, not a print job: ${other_jobs}\n"
 
   save_raw "48-experimental-clear-jobs.txt" "$EXPERIMENTAL_ACTION_LOG"
   save_raw "49-post-action-jobs-joblist.xml" "$POST_ACTION_JOB_LIST_XML"
@@ -907,10 +1082,163 @@ run_clear_jobs() {
   save_raw "51-post-action-ipp-attributes.txt" "$POST_ACTION_IPP_RAW"
 }
 
+clear_stuck_jobs() {
+  local job_urls="$1"
+
+  # The reset may have set the job free, or its number may now be a new job's.
+  if ! may_still_repair "$job_urls" || ! cancel_processing_jobs "$job_urls"; then
+    EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Left out: ${HOLD_BACK_REASON}\n"
+    hold_back_step experimental-clear-jobs
+    return 0
+  fi
+
+  refresh_post_action_state
+
+  if [ -n "$(still_processing "$POST_ACTION_JOB_LIST_XML" "$job_urls")" ]; then
+    run_fallback_reset "$job_urls"
+  fi
+
+  if ! job_list_was_read "$POST_ACTION_JOB_LIST_XML"; then
+    repair_step_failed experimental-clear-jobs "could not read /Jobs/JobList afterwards"
+  elif [ -n "$(still_processing "$POST_ACTION_JOB_LIST_XML" "$job_urls")" ]; then
+    repair_step_failed experimental-clear-jobs "a job is still processing"
+  fi
+}
+
+# The last resort for JOB_URLS, unless it would end somebody else's job.
+run_fallback_reset() {
+  local result="" outcome="sent"
+
+  if other_job_is_processing "$1"; then
+    outcome="not sent, because another job is processing"
+  elif ! may_still_repair "$(still_processing "$POST_ACTION_JOB_LIST_XML" "$1")"; then
+    outcome="not sent, because $HOLD_BACK_REASON"
+  elif ! result="$(send_soft_reset_pjl "$ENDPOINT_HOST" 2>&1)"; then
+    outcome="failed"
+  fi
+  EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Fallback soft PJL reset ${outcome}\n${result}\n"
+  [ "$outcome" != "sent" ] || refresh_post_action_state
+}
+
+# True when the last job list shows any processing job besides JOB_URLS.
+other_job_is_processing() {
+  [ -n "$(name_other_processing_jobs "$POST_ACTION_JOB_LIST_XML")" ] ||
+    extract_processing_print_job_urls "$POST_ACTION_JOB_LIST_XML" | grep -Fqxv -- "$1"
+}
+
+same_jobs() {
+  [ "$(printf '%s\n' "$1" | tr ' ' '\n' | sort)" = "$(printf '%s\n' "$2" | tr ' ' '\n' | sort)" ]
+}
+
+# With --only-if-stuck, look again and fail, with HOLD_BACK_REASON set, unless
+# the same fault is still there and JOBS are still the only print jobs.
+may_still_repair() {
+  local jobs="$1"
+
+  [ -n "$ONLY_IF_STUCK" ] || return 0
+  look_at_printer
+  HOLD_BACK_REASON=""
+  case "$PRINT_ENGINE_HEALTH" in
+    stuck|degraded)
+      if ! job_list_was_read "$HP_JOB_LIST_XML"; then
+        HOLD_BACK_REASON="the printer's job list could not be read"
+      elif ! same_jobs "$HP_PRINT_JOBS" "$jobs"; then
+        HOLD_BACK_REASON="the printer now has print jobs (${HP_PRINT_JOBS:-none}) that are not the jobs seen before (${jobs:-none})"
+      fi
+      ;;
+    *) HOLD_BACK_REASON="the printer is now $PRINT_ENGINE_HEALTH: $PRINT_ENGINE_DETAIL" ;;
+  esac
+  [ -z "$HOLD_BACK_REASON" ]
+}
+
+# The same after a change, which may have cured the printer or ended some of JOBS.
+may_still_repair_after_change() {
+  [ -n "$ONLY_IF_STUCK" ] || return 0
+  may_still_repair "$(still_processing "$(fetch_url "/Jobs/JobList" || true)" "$1")"
+}
+
+remember_remaining_fault() {
+  case "$PRINT_ENGINE_HEALTH" in
+    healthy|active) ;;
+    *) STILL_WRONG=1 ;;
+  esac
+}
+
+hold_back_step() {
+  repair_step_skipped "$1" "$HOLD_BACK_REASON"
+  remember_remaining_fault
+}
+
+# Leave every step out, and remember whether a fault remains.
+hold_back() {
+  local step
+
+  for step in $REPAIR_STEPS; do
+    REPAIR_SKIPPED="${REPAIR_SKIPPED}$step: $HOLD_BACK_REASON"$'\n'
+  done
+  CANCEL_CONNECTING_NOT_SENT="$HOLD_BACK_REASON"
+  EXPERIMENTAL_ACTION_LOG="Nothing was repaired: ${HOLD_BACK_REASON}\n"
+  remember_remaining_fault
+  printf 'NOTE: Nothing was repaired: %s\n' "$HOLD_BACK_REASON" >&2
+}
+
+run_repair_step() {
+  case "$1" in
+    soft-reset-pjl) run_soft_reset ;;
+    cancel-connecting) run_cancel_connecting ;;
+    experimental-clear-jobs) run_clear_jobs ;;
+  esac
+}
+
 run_repair_recipe() {
-  [ "$SEND_SOFT_RESET_PJL" -eq 0 ] || run_soft_reset
-  [ "$CANCEL_CONNECTING" -eq 0 ] || run_cancel_connecting
-  [ "$EXPERIMENTAL_CLEAR_JOBS" -eq 0 ] || run_clear_jobs
+  [ "$REPAIR_ACTION_SELECTED" -eq 1 ] || return 0
+  require_endpoint_host
+  read_state_before_repair
+
+  if ! may_still_repair "${ONLY_IF_STUCK#none}"; then
+    hold_back
+    return 0
+  fi
+  # The last look is the one that counts, and it saw no other print jobs.
+  [ -z "$ONLY_IF_STUCK" ] || BEFORE_JOB_LIST_XML="$HP_JOB_LIST_XML"
+
+  for REPAIR_STEP in $REPAIR_STEPS; do
+    run_repair_step "$REPAIR_STEP"
+    REPAIR_STEPS_FINISHED="${REPAIR_STEPS_FINISHED} $REPAIR_STEP"
+  done
+  REPAIR_STEP=""
+}
+
+# Say how far an interrupted repair got.
+report_interrupted_repair() {
+  local step result finished="" remaining=""
+
+  [ "$REPAIR_ACTION_SELECTED" -eq 1 ] || return 0
+  if [ -z "$REPAIR_STEP$REPAIR_STEPS_FINISHED" ]; then
+    note "Repair interrupted before the first step. Nothing was changed."
+    return 0
+  fi
+
+  for step in $REPAIR_STEPS; do
+    case " $REPAIR_STEPS_FINISHED " in
+      *" $step "*) result="$(repair_step_result "$step")"; finished="${finished:+$finished, }$step$result" ;;
+      *) [ "$step" = "$REPAIR_STEP" ] || remaining="${remaining:+$remaining, }$step" ;;
+    esac
+  done
+  if [ -z "$REPAIR_STEP" ]; then
+    note "Interrupted after the last repair step. Done: $finished."
+  else
+    note "Repair interrupted. Done: ${finished:-none}. Stopped during $REPAIR_STEP, which may or may not have taken effect. Not done: ${remaining:-none}."
+  fi
+}
+
+# Prints " (failed)" or " (left out)" for a finished step that did not happen.
+repair_step_result() {
+  if [ -n "$(skip_reason "$1")" ]; then
+    printf ' (left out)'
+  elif printf '%s' "$REPAIR_FAILURES" | grep -Fqx -- "$1"; then
+    printf ' (failed)'
+  fi
 }
 
 # ---- collection ----
@@ -960,7 +1288,10 @@ parse_hp_state() {
   EPRINT_CONNECTION_REASON="$(printf '%s\n' "${EPRINT_CONNECTION_REASON_XML:-}" | tr -d '[:space:]')"
   EVENT_TABLE_SUMMARY="$(extract_event_table_summary "${EVENT_TABLE_XML:-}")"
   HP_JOB_LIST_SUMMARY="$(extract_hp_job_list_summary "$HP_JOB_LIST_XML")"
-  HP_PROCESSING_JOB_COUNT="$(count_matching_lines "$HP_JOB_LIST_SUMMARY" " state=Processing( |$)")"
+  HP_PROCESSING_JOB_COUNT="$(count_matching_lines "$HP_JOB_LIST_SUMMARY" " category=Print state=Processing ")"
+  HP_PRINT_JOBS="$(extract_processing_print_job_urls "$HP_JOB_LIST_XML" | tr '\n' ' ')"
+  HP_PRINT_JOBS="${HP_PRINT_JOBS% }"
+  HP_OTHER_JOBS="$(name_other_processing_jobs "$HP_JOB_LIST_XML")"
 }
 
 collect_hp_state() {
@@ -985,27 +1316,153 @@ collect_snmp_state() {
   SNMP_SUPPLIES_SUMMARY="$(extract_snmp_supplies_summary "$SNMP_SUPPLIES_RAW")"
 }
 
+# Read and classify the printer. IPP comes last: it shows a job soonest.
+look_at_printer() {
+  clear_endpoint_variables "$HP_REPORT_ENDPOINTS"
+  collect_hp_state "$HP_PLAIN_ENDPOINTS"
+  collect_ipp_attributes
+  collect_ipp_jobs
+  classify_health
+}
+
 # ---- health classification ----
 
+# The reasons are a comma-separated list when there are several.
+spool_is_full() {
+  case "$IPP_STATE_REASONS" in
+    *spool-area-full*) return 0 ;;
+  esac
+  return 1
+}
+
+# get-jobs answers with no jobs and does not answer look alike without this.
+ipp_jobs_were_read() {
+  case "$IPP_JOBS_RAW" in
+    *"status-code = successful-ok"*) return 0 ;;
+  esac
+  return 1
+}
+
+# A printer without the page says so with a redirect or a 4xx. After any other
+# answer, or none, it may hold jobs that were not seen.
+job_list_is_unknown() {
+  ! job_list_was_read "$HP_JOB_LIST_XML" || return 1
+  [ -n "$ENDPOINT_HOST" ] || return 0
+  case "$(http_status "/Jobs/JobList")" in
+    [34][0-9][0-9]) return 1 ;;
+  esac
+}
+
+# HP still holds a print job that IPP, itself idle, says is over.
+hp_job_left_behind() {
+  [ "$HP_PROCESSING_JOB_COUNT" -gt 0 ] && [ "$IPP_STATE" = "idle" ]
+}
+
+ipp_is_printing() {
+  [ "$IPP_STATE" = "processing" ] || [ "$IPP_PROCESSING_JOB_COUNT" -gt 0 ]
+}
+
+# One look cannot tell a job left behind from one that just started or ended,
+# so wait and read both job lists again.
+recheck_job_left_behind() {
+  local first_jobs="$HP_PRINT_JOBS"
+
+  HP_JOBS_CHANGED=0
+  hp_job_left_behind && ! ipp_is_printing || return 0
+  sleep "$STUCK_RECHECK_SECONDS" || die "HP_STUCK_RECHECK_SECONDS is not a number of seconds: $STUCK_RECHECK_SECONDS"
+  HP_JOB_LIST_XML="$(fetch_url "/Jobs/JobList" || true)"
+  parse_hp_state
+  collect_ipp_attributes
+  collect_ipp_jobs
+  same_jobs "$HP_PRINT_JOBS" "$first_jobs" || HP_JOBS_CHANGED=1
+}
+
+# Prints what a person must do at the printer before it can print, or nothing.
+# Reasons ending in -warning or -report do not stop a printer by themselves.
+printer_needs() {
+  local reason need=""
+
+  while IFS= read -r reason; do
+    [ "$IPP_STATE" = "stopped" ] || case "$reason" in *-warning|*-report) continue ;; esac
+    need="$(need_for_reason "$reason")"
+    [ -z "$need" ] || break
+  done <<EOF
+$(printf '%s\n' "$IPP_STATE_REASONS" | tr ',' '\n')
+EOF
+
+  if [ -z "$need" ] && [ "$IPP_STATE" = "stopped" ]; then
+    need="check its display"
+  fi
+  [ -z "$need" ] || printf '%s (IPP state %s, reasons: %s)' "$need" "${IPP_STATE:-unknown}" "${IPP_STATE_REASONS:-none}"
+}
+
+# The printer-state-reasons of RFC 8011 that wait for a person.
+need_for_reason() {
+  case "$1" in
+    media-empty*|media-needed*) printf 'load paper' ;;
+    media-jam*) printf 'clear the paper jam' ;;
+    cover-open*|door-open*|interlock-open*) printf 'close the cover' ;;
+    input-tray-missing*|output-tray-missing*) printf 'put the paper tray back' ;;
+    output-area-full*) printf 'empty the output tray' ;;
+    marker-supply-empty*|toner-empty*) printf 'replace the empty ink or toner' ;;
+    marker-waste-full*) printf 'replace the full waste ink or toner container' ;;
+    paused*) printf 'resume it at its control panel' ;;
+  esac
+}
+
+# Prints what the printer is busy with, or nothing.
+printer_activity() {
+  if ipp_is_printing; then
+    printf 'IPP says a job is printing'
+  elif [ -n "$HP_OTHER_JOBS" ]; then
+    printf 'it is busy with a job that is not a print job: %s' "$HP_OTHER_JOBS"
+  elif [ "$HP_PROCESSING_JOB_COUNT" -gt 0 ] && [ "$IPP_STATE" != "idle" ]; then
+    printf 'it holds a print job, and IPP does not say whether it is printing'
+  elif [ "$HP_PROCESSING_JOB_COUNT" -gt 0 ] && [ "$HP_JOBS_CHANGED" -eq 1 ]; then
+    printf 'its print jobs are moving on'
+  fi
+}
+
+set_print_engine_health() {
+  PRINT_ENGINE_HEALTH="$1"
+  PRINT_ENGINE_DETAIL="$2"
+}
+
+# "stuck" and "degraded" make lucky.sh repair, so anything that shows a working
+# printer, or one waiting for a person, comes first.
 classify_print_engine_health() {
-  if [ "$IPP_STATE_REASONS" = "spool-area-full-report" ]; then
-    PRINT_ENGINE_HEALTH="stuck"
-    PRINT_ENGINE_DETAIL="printer reports spool-area-full-report"
-  elif [ "$HP_PROCESSING_JOB_COUNT" -gt 0 ] && [ "$IPP_PROCESSING_JOB_COUNT" -eq 0 ]; then
-    PRINT_ENGINE_HEALTH="stuck"
-    PRINT_ENGINE_DETAIL="internal printer job is still processing"
+  local needs activity
+
+  needs="$(printer_needs)"
+  activity="$(printer_activity)"
+  if [ -n "$needs" ]; then
+    set_print_engine_health needs-attention "$needs"
+  elif [ -n "$activity" ]; then
+    set_print_engine_health active "$activity"
+  elif spool_is_full; then
+    set_fault_if_known_free stuck "printer reports spool-area-full-report"
+  elif hp_job_left_behind; then
+    set_fault_if_known_free stuck "internal printer job is still processing"
   elif status_is_busy; then
-    PRINT_ENGINE_HEALTH="active"
-    PRINT_ENGINE_DETAIL="printer status is ${STATUS_CATEGORY}"
+    set_print_engine_health active "printer status is ${STATUS_CATEGORY}"
   elif [ -n "$PRODUCT_ERROR_LOG" ]; then
-    PRINT_ENGINE_HEALTH="degraded"
-    PRINT_ENGINE_DETAIL="hidden HP error log is non-empty"
-  elif [ -z "$STATUS_CATEGORY" ] && [ -z "${IPP_STATE:-}" ]; then
-    PRINT_ENGINE_HEALTH="unknown"
-    PRINT_ENGINE_DETAIL="printer status could not be observed"
+    # The log may be old.
+    set_fault_if_known_free degraded "hidden HP error log is non-empty"
+  elif [ -z "$STATUS_CATEGORY" ] && [ -z "$IPP_STATE" ]; then
+    set_print_engine_health unknown "printer status could not be observed"
+  elif job_list_is_unknown; then
+    set_print_engine_health unknown "could not read the printer's job list"
   else
-    PRINT_ENGINE_HEALTH="healthy"
-    PRINT_ENGINE_DETAIL="printer reports ready/idle"
+    set_print_engine_health healthy "printer reports ready/idle"
+  fi
+}
+
+# A fault counts only when IPP answered and listed no job that is printing.
+set_fault_if_known_free() {
+  if [ -n "$IPP_STATE" ] && ipp_jobs_were_read; then
+    set_print_engine_health "$1" "$2"
+  else
+    set_print_engine_health unknown "$2, but could not tell whether a job is printing"
   fi
 }
 
@@ -1015,12 +1472,21 @@ status_is_busy() {
   esac
 }
 
+# A service an unregistered printer does not report counts as off.
 eprint_services_disabled() {
-  [ "$EPRINT_EMAIL_SERVICE:$EPRINT_SIP_SERVICE:$EPRINT_MOBILE_APPS_SERVICE:$EPRINT_REGISTRATION_STATE" = "disabled:disabled:disabled:unregistered" ]
+  [ "$EPRINT_REGISTRATION_STATE" = "unregistered" ] &&
+    printf '%s\n' "$EPRINT_EMAIL_SERVICE:$EPRINT_SIP_SERVICE:$EPRINT_MOBILE_APPS_SERVICE" \
+      | grep -Eqx '(disabled)?:(disabled)?:(disabled)?'
 }
 
 eprint_fully_connected() {
   [ "$EPRINT_REGISTRATION_STATE:$EPRINT_XMPP_STATE:$EPRINT_SIGNALING_STATE" = "registered:connected:connected" ]
+}
+
+# False when a value is missing, or is neither connected nor disconnected.
+eprint_state_is_clear() {
+  printf '%s' "$EPRINT_REGISTRATION_STATE:$EPRINT_XMPP_STATE:$EPRINT_SIGNALING_STATE" \
+    | grep -Eqx '(un)?registered:(dis)?connected:(dis)?connected'
 }
 
 eprint_state_reported() {
@@ -1037,6 +1503,9 @@ classify_cloud_health() {
   elif [ "$SUBSCRIPTION_CONSUMABLE_COUNT" -gt 0 ] && eprint_fully_connected; then
     CLOUD_HEALTH="healthy"
     CLOUD_DETAIL="Instant Ink cloud path is fully connected"
+  elif [ "$SUBSCRIPTION_CONSUMABLE_COUNT" -gt 0 ] && ! eprint_state_is_clear; then
+    CLOUD_HEALTH="unknown"
+    CLOUD_DETAIL="subscription cartridges installed, but the printer does not clearly report its cloud connection"
   elif [ "$SUBSCRIPTION_CONSUMABLE_COUNT" -gt 0 ]; then
     CLOUD_HEALTH="degraded"
     CLOUD_DETAIL="subscription cartridges installed, but HP cloud signaling is not fully connected"
@@ -1051,9 +1520,17 @@ classify_cloud_health() {
 
 classify_mac_queue_health() {
   case "$QUEUE_STATUS_LINE" in
-    *disabled*)
+    "")
+      MAC_QUEUE_HEALTH="unknown"
+      MAC_QUEUE_DETAIL="CUPS has no status for this queue"
+      ;;
+    *" disabled since "*)
       MAC_QUEUE_HEALTH="degraded"
       MAC_QUEUE_DETAIL="CUPS queue is disabled"
+      ;;
+    *" is holding new jobs."*)
+      MAC_QUEUE_HEALTH="held"
+      MAC_QUEUE_DETAIL="CUPS queue is holding new jobs"
       ;;
     *"now printing"*)
       MAC_QUEUE_HEALTH="active"
@@ -1067,6 +1544,7 @@ classify_mac_queue_health() {
 }
 
 classify_health() {
+  recheck_job_left_behind
   classify_print_engine_health
   classify_cloud_health
   classify_mac_queue_health
@@ -1083,31 +1561,55 @@ plain_kv() {
 }
 
 emit_plain_repair_actions() {
-  if [ "$SEND_SOFT_RESET_PJL" -eq 1 ]; then
+  local step
+
+  if [ "$SEND_SOFT_RESET_PJL" -eq 1 ] && [ -z "$(skip_reason soft-reset-pjl)" ]; then
     plain_kv repair_action soft-reset-pjl
   fi
 
-  if [ "$EXPERIMENTAL_CLEAR_JOBS" -eq 1 ]; then
-    plain_kv repair_action experimental-clear-jobs
-    plain_kv experimental_clear_jobs_post_action_status_category "${POST_ACTION_STATUS_CATEGORY:-unknown}"
-    plain_kv experimental_clear_jobs_post_action_printer_state "${POST_ACTION_IPP_STATE:-unknown}"
-    plain_kv experimental_clear_jobs_post_action_printer_state_reasons "${POST_ACTION_IPP_REASONS:-unknown}"
-    plain_kv experimental_clear_jobs_post_action_queued_job_count "${POST_ACTION_IPP_QUEUED:-unknown}"
-    if [ -n "$POST_ACTION_JOB_LIST_SUMMARY" ]; then
-      plain_kv experimental_clear_jobs_post_action_joblist_summary "$POST_ACTION_JOB_LIST_SUMMARY"
-    fi
+  if [ "$EXPERIMENTAL_CLEAR_JOBS" -eq 1 ] && [ -z "$(skip_reason experimental-clear-jobs)" ]; then
+    emit_plain_clear_jobs
   fi
 
-  if [ "$CANCEL_CONNECTING" -eq 1 ]; then
-    plain_kv repair_action cancel-connecting
-    plain_kv cancel_connecting_http_code "${CANCEL_CONNECTING_HTTP_CODE:-unknown}"
-    plain_kv pre_action_product_status_category "$(extract_tag_value "$CANCEL_CONNECTING_PRE_STATUS_XML" "pscat:StatusCategory")"
-    plain_kv post_action_product_status_category "$(extract_tag_value "$CANCEL_CONNECTING_POST_STATUS_XML" "pscat:StatusCategory")"
-    plain_kv pre_action_eprint_registration_state "$(extract_tag_value "$CANCEL_CONNECTING_PRE_CONFIG_XML" "ep:RegistrationState")"
-    plain_kv post_action_eprint_registration_state "$(extract_tag_value "$CANCEL_CONNECTING_POST_CONFIG_XML" "ep:RegistrationState")"
-    plain_kv pre_action_consumable_subscription_status "$(extract_tag_value "$CANCEL_CONNECTING_PRE_SUBSCRIPTION_XML" "cs:Status")"
-    plain_kv post_action_consumable_subscription_status "$(extract_tag_value "$CANCEL_CONNECTING_POST_SUBSCRIPTION_XML" "cs:Status")"
+  if [ -n "$CANCEL_CONNECTING_TIMESTAMP" ]; then
+    emit_plain_cancel_connecting
   fi
+
+  while IFS= read -r step; do
+    [ -n "$step" ] || continue
+    plain_kv repair_skipped "${step%%:*}"
+    plain_kv repair_skipped_reason "$step"
+  done <<EOF
+$REPAIR_SKIPPED
+EOF
+
+  while IFS= read -r step; do
+    [ -z "$step" ] || plain_kv repair_failed "$step"
+  done <<EOF
+$REPAIR_FAILURES
+EOF
+}
+
+emit_plain_clear_jobs() {
+  plain_kv repair_action experimental-clear-jobs
+  plain_kv experimental_clear_jobs_post_action_status_category "${POST_ACTION_STATUS_CATEGORY:-unknown}"
+  plain_kv experimental_clear_jobs_post_action_printer_state "${POST_ACTION_IPP_STATE:-unknown}"
+  plain_kv experimental_clear_jobs_post_action_printer_state_reasons "${POST_ACTION_IPP_REASONS:-unknown}"
+  plain_kv experimental_clear_jobs_post_action_queued_job_count "${POST_ACTION_IPP_QUEUED:-unknown}"
+  if [ -n "$POST_ACTION_JOB_LIST_SUMMARY" ]; then
+    plain_kv experimental_clear_jobs_post_action_joblist_summary "$POST_ACTION_JOB_LIST_SUMMARY"
+  fi
+}
+
+emit_plain_cancel_connecting() {
+  plain_kv repair_action cancel-connecting
+  plain_kv cancel_connecting_http_code "${CANCEL_CONNECTING_HTTP_CODE:-unknown}"
+  plain_kv pre_action_product_status_category "$(extract_tag_value "$CANCEL_CONNECTING_PRE_STATUS_XML" "pscat:StatusCategory")"
+  plain_kv post_action_product_status_category "$(extract_tag_value "$CANCEL_CONNECTING_POST_STATUS_XML" "pscat:StatusCategory")"
+  plain_kv pre_action_eprint_registration_state "$(extract_tag_value "$CANCEL_CONNECTING_PRE_CONFIG_XML" "ep:RegistrationState")"
+  plain_kv post_action_eprint_registration_state "$(extract_tag_value "$CANCEL_CONNECTING_POST_CONFIG_XML" "ep:RegistrationState")"
+  plain_kv pre_action_consumable_subscription_status "$(extract_tag_value "$CANCEL_CONNECTING_PRE_SUBSCRIPTION_XML" "cs:Status")"
+  plain_kv post_action_consumable_subscription_status "$(extract_tag_value "$CANCEL_CONNECTING_POST_SUBSCRIPTION_XML" "cs:Status")"
 }
 
 emit_plain_summary() {
@@ -1116,6 +1618,8 @@ emit_plain_summary() {
   plain_kv host "${HOST:-unknown}"
   plain_kv ipv4 "${RESOLVED_IP:-unknown}"
   plain_kv print_engine_health "$PRINT_ENGINE_HEALTH"
+  plain_kv print_engine_detail "$PRINT_ENGINE_DETAIL"
+  [ -z "$HP_PRINT_JOBS" ] || plain_kv processing_print_jobs "$HP_PRINT_JOBS"
   plain_kv cloud_health "$CLOUD_HEALTH"
   plain_kv mac_queue_health "$MAC_QUEUE_HEALTH"
   plain_kv status_category "${STATUS_CATEGORY:-unknown}"
@@ -1127,11 +1631,7 @@ emit_plain_summary() {
 }
 
 run_plain_report() {
-  collect_ipp_attributes
-  clear_endpoint_variables "$HP_REPORT_ENDPOINTS"
-  collect_hp_state "$HP_PLAIN_ENDPOINTS"
-  collect_ipp_jobs
-  classify_health
+  look_at_printer
   save_ipp_captures
   emit_plain_summary
 }
@@ -1149,11 +1649,15 @@ report_quick_summary() {
   if [ "$SAVE_RAW" -eq 1 ]; then
     note "Raw output directory: $OUTPUT_DIR"
   fi
-  if [ "$SEND_SOFT_RESET_PJL" -eq 1 ]; then
-    note "Soft PJL reset sent: ${RESET_TIMESTAMP:-unknown}"
+  if [ -n "$(skip_reason soft-reset-pjl)" ]; then
+    note "Soft PJL reset left out: $(skip_reason soft-reset-pjl)"
+  elif [ "$SEND_SOFT_RESET_PJL" -eq 1 ]; then
+    note "Soft PJL reset sent: ${RESET_TIMESTAMP:-no, the connection failed}"
     note "Soft PJL reset target: ${ENDPOINT_HOST:-unknown}"
   fi
-  if [ "$CANCEL_CONNECTING" -eq 1 ]; then
+  if [ -n "$CANCEL_CONNECTING_NOT_SENT" ]; then
+    note "HP web services left alone: $CANCEL_CONNECTING_NOT_SENT"
+  elif [ "$CANCEL_CONNECTING" -eq 1 ]; then
     note "Cancel connecting action sent: ${CANCEL_CONNECTING_TIMESTAMP:-unknown}"
     note "Cancel connecting target: ${ENDPOINT_HOST:-unknown}"
     note "Cancel connecting HTTP code: ${CANCEL_CONNECTING_HTTP_CODE:-unknown}"
@@ -1426,7 +1930,7 @@ report_job_interpretation() {
   if [ -n "$EVENT_TABLE_SUMMARY" ]; then
     note "EventMgmt shows the most recent device-side event categories above."
   fi
-  if [ "$IPP_PROCESSING_JOB_COUNT" -gt 0 ] && [ "$HP_PROCESSING_JOB_COUNT" -gt 0 ] && [ "$IPP_STATE_REASONS" = "spool-area-full-report" ]; then
+  if [ "$IPP_PROCESSING_JOB_COUNT" -gt 0 ] && [ "$HP_PROCESSING_JOB_COUNT" -gt 0 ] && spool_is_full; then
     note "The printer is still holding at least one print job open internally while reporting spool-area-full-report."
   fi
   if [ "$IPP_PROCESSING_JOB_COUNT" -gt 0 ] && printf '%s\n' "$QUEUE_DETAIL" | grep -q 'Finished page'; then
@@ -1464,6 +1968,10 @@ report_clear_jobs_action() {
 
 report_cancel_connecting_action() {
   section "Web Services Action"
+  if [ -n "$CANCEL_CONNECTING_NOT_SENT" ]; then
+    note "HP web services left alone: $CANCEL_CONNECTING_NOT_SENT"
+    return 0
+  fi
   note "PUT /ePrint/ePrintConfigDyn.xml -> ${CANCEL_CONNECTING_HTTP_CODE:-unknown}"
   note "Pre-action ProductStatusDyn status-category: $(extract_tag_value "$CANCEL_CONNECTING_PRE_STATUS_XML" "pscat:StatusCategory")"
   note "Post-action ProductStatusDyn status-category: $(extract_tag_value "$CANCEL_CONNECTING_POST_STATUS_XML" "pscat:StatusCategory")"
@@ -1635,6 +2143,23 @@ run_prose_report() {
   fi
 }
 
+# Runs before any repair, so that a run asked to keep evidence never goes without.
+prepare_output_dir() {
+  [ "$SAVE_RAW" -eq 1 ] || return 0
+  OUTPUT_DIR="${OUTPUT_DIR:-./diagnostics-output/$(date +%Y%m%d-%H%M%S)}"
+  mkdir -p "$OUTPUT_DIR" && [ -w "$OUTPUT_DIR" ] || die "Cannot write to $OUTPUT_DIR"
+}
+
+choose_queue() {
+  if [ -z "$QUEUE" ] && [ -n "$HOST" ]; then
+    # The printer is given, so the queue is only reported on.
+    QUEUE="$(default_queue_candidates | head -n 1)"
+  elif [ -z "$QUEUE" ]; then
+    QUEUE="$(default_queue)" || exit $?
+  fi
+  [ -n "$QUEUE" ] || die "No CUPS printer queue found. Use --queue or --host."
+}
+
 main() {
   parse_args "$@"
   exit_early_for_help_or_errors
@@ -1642,13 +2167,8 @@ main() {
   have lpstat || die "lpstat is required"
   have curl || die "curl is required"
 
-  if [ "$SAVE_RAW" -eq 1 ] && [ -z "$OUTPUT_DIR" ]; then
-    OUTPUT_DIR="./diagnostics-output/$(date +%Y%m%d-%H%M%S)"
-  fi
-
-  [ -n "$QUEUE" ] || QUEUE="$(detect_default_queue)"
-  [ -n "$QUEUE" ] || die "No CUPS printer queue found. Use --queue or --host."
-
+  prepare_output_dir
+  choose_queue
   collect_cups_state
   resolve_printer_host
   run_repair_recipe
@@ -1658,16 +2178,17 @@ main() {
   else
     run_prose_report
   fi
+
+  [ -z "$REPAIR_FAILURES" ] && [ "$STILL_WRONG" -eq 0 ] || exit 1
 }
 
-# Clean up, then die of the signal itself so a calling script stops too.
+# Die of the signal itself so a calling script stops too.
 stop_on_signal() {
-  cleanup_temp_files
-  trap - EXIT "$1"
+  report_interrupted_repair >&2
+  trap - "$1"
   kill -s "$1" "$$"
 }
 
-trap cleanup_temp_files EXIT
 trap 'stop_on_signal INT' INT
 trap 'stop_on_signal TERM' TERM
 main "$@"

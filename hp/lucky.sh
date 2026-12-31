@@ -12,7 +12,8 @@
 #   1. Finds your printer automatically (or uses --host if given)
 #   2. Checks if anything looks wrong
 #   3. Tries to fix it if so (clears stuck jobs, resets cloud connection,
-#      re-enables a disabled Mac queue, unless --host is given)
+#      re-enables a disabled Mac queue, unless --host is given). Leaves a
+#      printer alone that is busy or waiting for a person, and says why
 #   4. Sends a test page with black and colour ink to prove the printer works
 
 set -u
@@ -35,11 +36,17 @@ Auto-diagnoses your printer, runs repair if needed, then proves printing works.
 No flags are required — just run it.
 
 Options:
-  --queue NAME  CUPS queue to use (the default queue if not given).
+  --queue NAME  CUPS queue to use. If not given, the default queue, or the
+                only one; with several and no default, stops.
   --host HOST   Printer hostname or IP (detected automatically if not given).
                 Without --queue, uses the one queue that prints to HOST;
                 if there is not exactly one, stops and changes nothing.
   -h, --help    Show this help text.
+
+A printer that is busy, or waiting for paper or another action, is left alone.
+Looks again right before a reset; a job that starts in the moment between that
+look and the reset can still be lost.
+Exits 1 if a repair step failed or a fault remains, after sending the test page.
 EOF
 }
 
@@ -81,8 +88,10 @@ set_option() {
 
 # With --host, the default queue may belong to another printer, so pick by address.
 choose_queue() {
-  if [ -n "$EXPLICIT_QUEUE" ] || [ -z "$EXPLICIT_HOST" ]; then
+  if [ -n "$EXPLICIT_QUEUE" ]; then
     printf '%s' "$EXPLICIT_QUEUE"
+  elif [ -z "$EXPLICIT_HOST" ]; then
+    default_queue
   else
     queue_for_host "$EXPLICIT_HOST" "$TIMEOUT_SECONDS"
   fi
@@ -103,11 +112,13 @@ needs_repair() {
   return 1
 }
 
-# Prints what to do with the Mac queue: nothing, enable or leave.
+# Prints what to do with the Mac queue: nothing, enable, leave or release.
 # With --host, the queue is still this Mac's default one and may print elsewhere.
 # A matching address is no proof: one print server can share several printers.
 plan_mac_queue() {
-  if [ "$1" != "degraded" ]; then
+  if [ "$1" = "held" ]; then
+    printf 'release'
+  elif [ "$1" != "degraded" ]; then
     printf 'nothing'
   elif [ -z "$EXPLICIT_HOST" ]; then
     printf 'enable'
@@ -123,6 +134,10 @@ apply_mac_queue_plan() {
       printf '  The print queue %s is disabled. It was left alone because it may belong to another printer.\n' "$2"
       printf '  If it is the right one, run: sudo cupsenable %s\n' "$2"
       ;;
+    release)
+      printf '  The print queue %s is holding new jobs, so the test page will wait in it.\n' "$2"
+      printf '  To release it, run: sudo cupsenable --release %s\n' "$2"
+      ;;
   esac
 }
 
@@ -136,8 +151,43 @@ enable_mac_queue() {
   fi
 }
 
+# Say what was found on a printer that is not repaired. $3 is the queue plan.
+report_unrepaired_printer() {
+  case "$1:$3" in
+    unknown:*) printf '  Printer status could not be read. The test page below checks printing.\n  Reason: %s\n' "$2" ;;
+    needs-attention:*) printf '  The printer needs attention: %s\n' "$2" ;;
+    active:*)
+      printf '  The printer was left alone: %s.\n' "$2"
+      printf '  If a job has been stuck for a long time, run ./hp/repair.sh --execute, which ends it.\n'
+      ;;
+    *:nothing) printf '  Everything looks OK.\n' ;;
+    *:release) printf '  The printer looks OK, but the print queue on this Mac is holding new jobs.\n' ;;
+    *) printf '  The printer looks OK, but the print queue on this Mac is disabled.\n' ;;
+  esac
+}
+
+# Repair the fault seen with print jobs $1; the rest are options for repair.sh.
+# --plain suppresses technical prose. Failed and left-out steps are named on stderr.
+repair_printer() {
+  local seen_jobs="${1:-none}"
+  local output status=0
+  shift
+
+  output="$("$script_dir/repair.sh" --execute --plain --only-if-stuck "$seen_jobs" "$@")" || status=1
+  if [ -n "$(plain_field "$output" repair_action)" ]; then
+    [ "$status" -eq 0 ] || printf '  Some repair steps failed. They are named above.\n'
+    printf '  Repair attempted. The test page below will help check whether printing works.\n'
+  else
+    printf '  The printer was left as it is, for the reason above.\n'
+    printf '  Wait for any job to finish, then run ./hp/lucky.sh again.\n'
+    printf '  If a job stays stuck, run ./hp/repair.sh --execute, which ends every print job.\n'
+  fi
+  return "$status"
+}
+
 main() {
   local diag_output queue host_ip print_engine_health mac_queue_health mac_queue_plan
+  local repair_failed=0
   local host_args=() queue_args=()
 
   parse_args "$@"
@@ -171,22 +221,18 @@ main() {
 
   if needs_repair "$print_engine_health"; then
     printf '\n  Found a problem with the printer (%s). Trying to fix it...\n' "$print_engine_health"
-    # --plain suppresses technical prose while still running all repair actions.
-    "$script_dir/repair.sh" --execute --plain ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"} >/dev/null 2>&1 || true
-    printf '  Repair attempted. The test page below will help check whether printing works.\n'
-  elif [ "$print_engine_health" = "unknown" ]; then
-    printf '  Printer status could not be read. The test page below checks printing.\n'
-  elif [ "$mac_queue_plan" != "nothing" ]; then
-    printf '  The printer looks OK, but the print queue on this Mac is disabled.\n'
+    repair_printer "$(plain_field "$diag_output" processing_print_jobs)" \
+      ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"} || repair_failed=1
   else
-    printf '  Everything looks OK.\n'
+    report_unrepaired_printer "$print_engine_health" "$(plain_field "$diag_output" print_engine_detail)" "$mac_queue_plan"
   fi
   # Last, so that no held job reaches the printer while it is being reset.
   apply_mac_queue_plan "$mac_queue_plan" "$queue"
 
   printf '\n'
-  "$script_dir/prove-print.sh" ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"}
+  "$script_dir/prove-print.sh" ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"} || exit $?
+  # After the test page, so that a calling script sees the failed repair.
+  [ "$repair_failed" -eq 0 ] || exit 1
 }
 
-trap cleanup_temp_files EXIT
 main "$@"

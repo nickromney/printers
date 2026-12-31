@@ -109,7 +109,7 @@ NetApps proxy-port: 0
 Security failsafe-state: off
 
 == Health Summary ==
-Print engine: stuck (printer reports spool-area-full-report)
+Print engine: active (IPP says a job is printing)
 Cloud/Instant Ink: not-in-use (no subscription cartridges detected)
 Mac queue: healthy (CUPS queue is enabled and idle)
 
