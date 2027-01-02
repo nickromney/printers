@@ -119,6 +119,16 @@ EOF
   assert_file_contains "${MOCK_STATE_DIR}/last_nc_args.txt" "192.0.2.25 9100"
 }
 
+@test "lucky does not reset the address of an lpd queue that --host does not name" {
+  printf 'processing\n' > "${MOCK_STATE_DIR}/job_list_mode"
+  set_mock_device_uri "lpd://192.0.2.99/queue"
+
+  run "$LUCKY_UNDER_TEST"
+
+  [ "$status" -eq 0 ]
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+}
+
 @test "lucky passes an explicit host through to repair and prove-print" {
   printf 'processing\n' > "${MOCK_STATE_DIR}/job_list_mode"
 
@@ -307,4 +317,60 @@ MOCK
   assert_output_contains "$output" "No print queue on this Mac uses typo.invalid."
   assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
   assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
+}
+
+@test "lucky says when it has turned off HP web services, or may have" {
+  set_mock_state job_list_mode processing
+
+  run "$LUCKY_UNDER_TEST"
+
+  [ "$status" -eq 0 ]
+  [ -f "${MOCK_STATE_DIR}/last_eprint_put_payload.xml" ]
+  assert_output_contains "$output" "HP web services (remote printing, ink subscription) were turned off."
+  assert_output_contains "$output" "set them up again at the printer"
+  assert_output_not_contains "$output" "ePrint"
+
+  # Now disabled already, so left as they are.
+  set_mock_state job_list_mode processing
+  run "$LUCKY_UNDER_TEST"
+  assert_output_contains "$output" "Repair attempted."
+  assert_output_not_contains "$output" "HP web services (remote"
+
+  # A request that the printer refuses.
+  set_mock_state job_list_mode processing
+  set_mock_state eprint_mode registered
+  mv "${MOCK_BIN}/curl" "${MOCK_BIN}/curl.mock"
+  cat > "${MOCK_BIN}/curl" <<'MOCK'
+#!/usr/bin/env bash
+case " $* " in *" -X PUT "*ePrintConfigDyn.xml*) printf 403; exit 0 ;; esac
+exec "$0.mock" "$@"
+MOCK
+  chmod +x "${MOCK_BIN}/curl"
+  run "$LUCKY_UNDER_TEST"
+  [ "$status" -eq 1 ]
+  assert_output_contains "$output" "HP web services (remote printing, ink subscription) may have been turned off."
+}
+
+@test "lucky's help says that a repair can turn off HP web services" {
+  run "$LUCKY_UNDER_TEST" --help
+
+  assert_output_contains "$output" "turns off HP web services"
+  assert_output_contains "$output" "cannot turn them back on"
+}
+
+@test "every repair command lucky prints names the printer it checked" {
+  sed -i.bak 's#^device for \$queue: #device for Office: socket://192.0.2.99\ndevice for $queue: #' "${MOCK_BIN}/lpstat"
+  sed -i.bak 's#^  "-l -p HP_Test_Series__ABC123_")#  "-l -p Office"|"-W all -o Office"|"-W not-completed -o Office") exit 0 ;;\n&#' "${MOCK_BIN}/lpstat"
+  set_mock_state ipp_state processing
+
+  for option in "--host 192.0.2.99" "--queue Office"; do
+    # shellcheck disable=SC2086 # an option and its value
+    run "$LUCKY_UNDER_TEST" $option
+
+    [ "$status" -eq 0 ]
+    assert_output_contains "$output" "run this, which ends it: ./hp/repair.sh --execute --queue Office --host 192.0.2.99"
+    # That one, and the one below the test page.
+    [ "$(printf '%s\n' "$output" | grep -c 'repair.sh --execute')" -eq 2 ]
+    [ "$(printf '%s\n' "$output" | grep -c 'repair.sh --execute --queue Office --host 192.0.2.99$')" -eq 2 ]
+  done
 }

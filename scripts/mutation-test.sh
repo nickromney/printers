@@ -55,7 +55,10 @@ Options:
                     tests/<script-stem>*.bats under the repo root
   --timeout SECONDS Per-suite timeout, a timeout counts as killed (default 60)
   --max-mutants N   Safety cap on generated mutants (default 400)
-  --report-dir DIR  Work and report directory (default .run/mutation/<stem>)
+  --report-dir DIR  Work and report directory (default .run/mutation/<stem>).
+                    Deleted and made again on every run, --dry-run included.
+                    A directory that is not an earlier run, or that holds
+                    a file this runner does not write, is refused
   --no-fail         Exit 0 even when mutants survive
   --dry-run         Generate and summarize mutants without running suites
   --execute         Run the mutation cycle
@@ -131,6 +134,41 @@ resolve_inputs() {
   WORKDIR="${REPORT_DIR_ARG:-${REPO_ROOT}/.run/mutation/${STEM}}"
   BACKUP="${WORKDIR}/orig.sh"
   SOURCE="${WORKDIR}/source.sh"
+}
+
+# Prints what WORKDIR holds besides the files that this runner writes.
+list_foreign_files() {
+  (
+    cd -- "${WORKDIR}" >/dev/null || exit 1
+    find . -mindepth 1 \
+      ! \( -type d -path './mutants' \) \
+      ! \( -type f \( \
+        -path './mutants/[0-9][0-9][0-9][0-9].sh' -o \
+        -path './mutants/[0-9][0-9][0-9][0-9].line' -o \
+        -path './orig.sh' -o -path './source.sh' -o -path './run.log' -o \
+        -path './seen.tsv' -o -path './manifest.tsv' -o -path './functions.tsv' -o \
+        -path './invalid.tsv' -o -path './killed.tsv' -o -path './survived.tsv' -o \
+        -path './valid_ids.txt' -o -path './report.md' \
+      \) \)
+  )
+}
+
+# --report-dir may name any directory, so only ever delete an earlier run.
+clear_workdir() {
+  local foreign
+  if [ -d "${WORKDIR}" ]; then
+    if [ -n "$(ls -A "${WORKDIR}")" ] &&
+      { [ ! -f "${WORKDIR}/manifest.tsv" ] || [ ! -d "${WORKDIR}/mutants" ]; }; then
+      die "${WORKDIR} is not empty and does not hold an earlier run; nothing was deleted"
+    fi
+    foreign="$(list_foreign_files)" || die "cannot list ${WORKDIR}; nothing was deleted"
+    foreign="${foreign%%$'\n'*}"
+    [ -z "${foreign}" ] ||
+      die "${WORKDIR} holds ${foreign#./}, which this runner did not write; nothing was deleted"
+  elif [ -e "${WORKDIR}" ]; then
+    die "${WORKDIR} is not a directory; nothing was deleted"
+  fi
+  rm -rf "${WORKDIR}"
 }
 
 suite_label() {
@@ -270,7 +308,7 @@ preview_plan() {
     return 0
   fi
   resolve_inputs
-  rm -rf "${WORKDIR}"
+  clear_workdir
   local total
   total="$(generate_mutants)"
   filter_invalid_mutants
@@ -350,7 +388,7 @@ write_report() {
 
 execute_run() {
   resolve_inputs
-  rm -rf "${WORKDIR}"
+  clear_workdir
   mkdir -p "${WORKDIR}"
 
   local total

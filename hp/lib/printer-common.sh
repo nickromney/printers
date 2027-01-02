@@ -222,11 +222,11 @@ EOF
 }
 
 note() {
-  printf '%s\n' "$*"
+  printable "$*"
 }
 
 warn() {
-  printf 'WARN: %s\n' "$*" >&2
+  printable "WARN: $*" >&2
 }
 
 section() {
@@ -241,7 +241,7 @@ note_block() {
 
   if [ -n "$body" ]; then
     note "$label:"
-    printf '%s\n' "$body"
+    printable "$body"
   else
     note "$label: $empty_text"
   fi
@@ -260,13 +260,14 @@ send_soft_reset_pjl() {
   printf '\033%%-12345X@PJL\r\n@PJL RESET\r\n\033%%-12345X' | nc -w 2 "$target_host" 9100
 }
 
+# curl reads [1-9] and {a,b} in an address as a list unless --globoff is given.
 http_put_xml() {
   local url="$1"
   local payload="$2"
   local response_file="$3"
 
   # Longer than fetch_url: the printer may still be coming back from a reset.
-  curl -sS --max-time 30 -o "$response_file" -w '%{http_code}' \
+  curl -sS --globoff --max-time 30 -o "$response_file" -w '%{http_code}' \
     -X PUT \
     -H 'Content-Type: text/xml' \
     --data-binary "$payload" \
@@ -335,11 +336,11 @@ fetch_url() {
     return 1
   fi
 
-  curl -sS --max-time 10 "http://$ENDPOINT_HOST$path" 2>/dev/null
+  curl -sS --globoff --max-time 10 "http://$ENDPOINT_HOST$path" 2>/dev/null
 }
 
 http_status() {
-  curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "http://$ENDPOINT_HOST$1" 2>/dev/null
+  curl -sS --globoff --max-time 10 -o /dev/null -w '%{http_code}' "http://$ENDPOINT_HOST$1" 2>/dev/null
 }
 
 # Fetch each VARIABLE|path|raw-name row into VARIABLE, saving raw captures.
@@ -836,7 +837,11 @@ resolve_printer_host() {
     save_raw "04-dnssd-lookup.txt" "$lookup"
   fi
 
-  [ -n "$HOST" ] || HOST="$(host_from_ipp_uri "$DEVICE_URI")"
+  # An lpd address is often a shared print server, so it needs --host.
+  case "$DEVICE_URI" in
+    lpd://*) ;;
+    *) [ -n "$HOST" ] || HOST="$(host_from_device_uri "$DEVICE_URI")" ;;
+  esac
 
   if [ -n "$HOST" ] && have dns-sd; then
     resolve="$(run_for_seconds "$TIMEOUT_SECONDS" dns-sd -G v4v6 "$HOST")"
@@ -854,7 +859,7 @@ resolve_printer_host() {
 }
 
 require_endpoint_host() {
-  [ -n "$ENDPOINT_HOST" ] || die "the repair recipe requires a resolved printer host"
+  [ -n "$ENDPOINT_HOST" ] || die "No printer address was found from the queue, so nothing was repaired. Name the printer with --host."
   [ "$HOST_NOT_FOUND" -eq 0 ] || die "No address was found for $HOST, so nothing was repaired. Check the name and that the printer is on."
 }
 
@@ -865,7 +870,7 @@ repair_step_failed() {
 
 repair_step_skipped() {
   REPAIR_SKIPPED="${REPAIR_SKIPPED}$1: $2"$'\n'
-  printf 'NOTE: Repair step left out: %s\n' "$1: $2" >&2
+  printable "NOTE: Repair step left out: $1: $2" >&2
 }
 
 # Prints why STEP was left out, or nothing.
@@ -1011,6 +1016,11 @@ refresh_post_action_state() {
   POST_ACTION_IPP_QUEUED="$(extract_ipptool_value "$POST_ACTION_IPP_RAW" "queued-job-count")"
 }
 
+# The log holds device text as it came; report_clear_jobs_action makes it printable.
+log_action() {
+  EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}$1"$'\n'
+}
+
 # Fails if it stopped part way, because cancelling one job may set the next free.
 cancel_processing_jobs() {
   local job_urls="$1"
@@ -1019,17 +1029,20 @@ cancel_processing_jobs() {
   while IFS= read -r job_url; do
     [ -n "$job_url" ] || continue
     # The URL is appended to the host, so anything but a path could change the host.
-    if [ "${job_url#/}" = "$job_url" ]; then
-      EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Skipped job URL that is not a path on the printer: ${job_url}\n"
-      continue
-    fi
+    case "$job_url" in
+      [!/]*|*[!A-Za-z0-9/._-]*)
+        log_action "Skipped job URL that is not a plain path on the printer: ${job_url}"
+        continue
+        ;;
+    esac
     if [ -n "$last_cancelled" ] && ! may_still_repair_after_change "$job_urls"; then
       HOLD_BACK_REASON="stopped after asking to cancel $last_cancelled: $HOLD_BACK_REASON"
       return 1
     fi
     put_result="$(put_with_response send_hp_job_cancel_put "$ENDPOINT_HOST" "$job_url")"
     last_cancelled="$job_url"
-    EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}PUT ${job_url} -> ${put_result%%$'\t'*}\n${put_result#*$'\t'}\n"
+    log_action "PUT ${job_url} -> ${put_result%%$'\t'*}"
+    log_action "${put_result#*$'\t'}"
   done <<EOF
 $job_urls
 EOF
@@ -1061,20 +1074,21 @@ run_clear_jobs() {
   other_jobs="$(name_other_processing_jobs "$job_list")"
 
   if ! job_list_was_read "$BEFORE_JOB_LIST_XML" || ! job_list_was_read "$job_list"; then
-    EXPERIMENTAL_ACTION_LOG="Could not read /Jobs/JobList, so no jobs were cleared.\n"
+    log_action "Could not read /Jobs/JobList, so no jobs were cleared."
     repair_step_failed experimental-clear-jobs "could not read /Jobs/JobList"
   elif [ -n "$job_urls" ]; then
-    EXPERIMENTAL_ACTION_LOG="Found processing jobs:\n${job_urls}\n"
+    log_action "Found processing jobs:"
+    log_action "$job_urls"
     clear_stuck_jobs "$job_urls"
   elif [ -n "$before_urls" ]; then
-    EXPERIMENTAL_ACTION_LOG="No job was left to clear after the reset.\n"
+    log_action "No job was left to clear after the reset."
   elif [ -n "$other_jobs" ]; then
-    EXPERIMENTAL_ACTION_LOG="No processing print jobs found in /Jobs/JobList.\n"
+    log_action "No processing print jobs found in /Jobs/JobList."
     repair_step_skipped experimental-clear-jobs "not a print job: $other_jobs"
   else
-    EXPERIMENTAL_ACTION_LOG="No processing printer-side jobs found in /Jobs/JobList.\n"
+    log_action "No processing printer-side jobs found in /Jobs/JobList."
   fi
-  [ -z "$other_jobs" ] || EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Left alone, not a print job: ${other_jobs}\n"
+  [ -z "$other_jobs" ] || log_action "Left alone, not a print job: ${other_jobs}"
 
   save_raw "48-experimental-clear-jobs.txt" "$EXPERIMENTAL_ACTION_LOG"
   save_raw "49-post-action-jobs-joblist.xml" "$POST_ACTION_JOB_LIST_XML"
@@ -1087,7 +1101,7 @@ clear_stuck_jobs() {
 
   # The reset may have set the job free, or its number may now be a new job's.
   if ! may_still_repair "$job_urls" || ! cancel_processing_jobs "$job_urls"; then
-    EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Left out: ${HOLD_BACK_REASON}\n"
+    log_action "Left out: ${HOLD_BACK_REASON}"
     hold_back_step experimental-clear-jobs
     return 0
   fi
@@ -1116,7 +1130,8 @@ run_fallback_reset() {
   elif ! result="$(send_soft_reset_pjl "$ENDPOINT_HOST" 2>&1)"; then
     outcome="failed"
   fi
-  EXPERIMENTAL_ACTION_LOG="${EXPERIMENTAL_ACTION_LOG}Fallback soft PJL reset ${outcome}\n${result}\n"
+  log_action "Fallback soft PJL reset ${outcome}"
+  log_action "$result"
   [ "$outcome" != "sent" ] || refresh_post_action_state
 }
 
@@ -1177,9 +1192,9 @@ hold_back() {
     REPAIR_SKIPPED="${REPAIR_SKIPPED}$step: $HOLD_BACK_REASON"$'\n'
   done
   CANCEL_CONNECTING_NOT_SENT="$HOLD_BACK_REASON"
-  EXPERIMENTAL_ACTION_LOG="Nothing was repaired: ${HOLD_BACK_REASON}\n"
+  log_action "Nothing was repaired: ${HOLD_BACK_REASON}"
   remember_remaining_fault
-  printf 'NOTE: Nothing was repaired: %s\n' "$HOLD_BACK_REASON" >&2
+  printable "NOTE: Nothing was repaired: $HOLD_BACK_REASON" >&2
 }
 
 run_repair_step() {
@@ -1253,7 +1268,8 @@ collect_ipp_jobs() {
     IPP_JOBS_RAW="$(ipp_query "$ENDPOINT_HOST" get-jobs)"
   fi
   IPP_JOBS_SUMMARY="$(extract_jobs_summary "$IPP_JOBS_RAW")"
-  IPP_PROCESSING_JOB_COUNT="$(count_matching_lines "$IPP_JOBS_SUMMARY" "job-state=processing")"
+  # Not the summary: a job's name is on the same line there, and can hold any text.
+  IPP_PROCESSING_JOB_COUNT="$(count_matching_lines "$IPP_JOBS_RAW" "^[[:space:]]*job-state [(]enum[)] = processing")"
 }
 
 collect_ipp_attributes() {
@@ -1553,7 +1569,7 @@ classify_health() {
 # ---- plain output ----
 
 plain_value() {
-  printf '%s' "$1" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//'
+  printf '%s' "$1" | strip_controls | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//'
 }
 
 plain_kv() {
@@ -1666,16 +1682,16 @@ report_quick_summary() {
 
 report_cups_jobs() {
   section "CUPS"
-  printf '%s\n' "$CUPS_OVERVIEW"
+  printable "$CUPS_OVERVIEW"
   printf '\n'
-  printf '%s\n' "$QUEUE_DETAIL"
+  printable "$QUEUE_DETAIL"
   printf '\n'
   note_block "Recent jobs (last 24 hours)" "$RECENT_JOBS" "none found"
 
   printf '\n'
   if [ -n "$OLDER_JOBS" ]; then
     note "Older jobs (latest 10 before the last 24 hours):"
-    printf '%s\n' "$OLDER_JOBS"
+    printable "$OLDER_JOBS"
   fi
 }
 
@@ -1711,7 +1727,7 @@ report_cups_errors() {
   printf '\n'
   if [ -n "$older_errors" ]; then
     note "Older CUPS errors/warnings (before the last 24 hours):"
-    printf '%s\n' "$older_errors"
+    printable "$older_errors"
   fi
 }
 
@@ -1733,14 +1749,14 @@ report_ipp() {
   note "marker-levels: ${IPP_MARKER_LEVELS:-unknown}"
   if [ -n "$IPP_JOBS_SUMMARY" ]; then
     note "IPP jobs:"
-    printf '%s\n' "$IPP_JOBS_SUMMARY"
+    printable "$IPP_JOBS_SUMMARY"
   fi
 }
 
 report_hp_status_and_logs() {
   if [ -n "$DISCOVERY_ENDPOINTS" ]; then
     note "DiscoveryTree DevMgmt endpoints:"
-    printf '%s\n' "$DISCOVERY_ENDPOINTS"
+    printable "$DISCOVERY_ENDPOINTS"
   else
     warn "DiscoveryTree.xml did not return endpoints"
   fi
@@ -1775,7 +1791,7 @@ report_hp_usage_and_consumables() {
   printf '\n'
   if [ -n "$CONSUMABLE_SUMMARY" ]; then
     note "ConsumableConfigDyn summary:"
-    printf '%s\n' "$CONSUMABLE_SUMMARY"
+    printable "$CONSUMABLE_SUMMARY"
     note "Consumable subscription-level: ${SUBSCRIPTION_LEVEL:-unknown}"
     note "Consumables marked as subscription cartridges: ${SUBSCRIPTION_CONSUMABLE_COUNT}"
   else
@@ -1839,7 +1855,7 @@ report_hp_subscription_and_events() {
   printf '\n'
   if [ -n "$HP_JOB_LIST_SUMMARY" ]; then
     note "Jobs/JobList summary:"
-    printf '%s\n' "$HP_JOB_LIST_SUMMARY"
+    printable "$HP_JOB_LIST_SUMMARY"
   fi
 
   printf '\n'
@@ -1870,7 +1886,7 @@ report_health_summary() {
 report_snmp() {
   section "SNMP"
   if [ -n "$SNMP_STATUS_RAW" ]; then
-    printf '%s\n' "$SNMP_STATUS_RAW"
+    printable "$SNMP_STATUS_RAW"
   else
     note "SNMP status query: unavailable or no IPv4 address resolved"
   fi
@@ -1951,7 +1967,7 @@ report_interpretation() {
 
 report_clear_jobs_action() {
   section "Experimental Actions"
-  printf '%b' "$EXPERIMENTAL_ACTION_LOG"
+  printf '%s' "$EXPERIMENTAL_ACTION_LOG" | strip_controls
   if [ -z "$POST_ACTION_JOB_LIST_SUMMARY$POST_ACTION_STATUS_CATEGORY$POST_ACTION_IPP_STATE" ]; then
     return 0
   fi
@@ -1962,7 +1978,7 @@ report_clear_jobs_action() {
   note "Post-action ProductStatusDyn status-category: ${POST_ACTION_STATUS_CATEGORY:-unknown}"
   if [ -n "$POST_ACTION_JOB_LIST_SUMMARY" ]; then
     note "Post-action Jobs/JobList summary:"
-    printf '%s\n' "$POST_ACTION_JOB_LIST_SUMMARY"
+    printable "$POST_ACTION_JOB_LIST_SUMMARY"
   fi
 }
 
@@ -2085,7 +2101,7 @@ capture_monitor_sample() {
     MONITOR_LAST_ACTIVE=1
   fi
 
-  print_monitor_sample "$dir"
+  print_monitor_sample "$dir" | strip_controls
 }
 
 run_monitor() {

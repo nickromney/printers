@@ -112,6 +112,17 @@ Ink levels before printing:
   [ -f "${MOCK_STATE_DIR}/last_lp_file.ps" ]
 }
 
+@test "prove-print shows an ink level that is not a number as unknown" {
+  sed -i.bak "s/= 30,70/= \\\\033]0;fake\\\\007,70/" "${MOCK_BIN}/ipptool"
+
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.25
+
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" "  colour ink: unknown
+  black ink: 70%"
+  assert_output_not_contains "$output" "fake"
+}
+
 @test "prove-print discovers the printer and queries its IPv4 address" {
   run "$PROVE_PRINT_UNDER_TEST"
 
@@ -212,6 +223,35 @@ add_queue() {
   [ "$(cat "${MOCK_STATE_DIR}/last_lp_dest.txt")" = "Other_Queue" ]
 }
 
+@test "prove-print --host does not take an @ in a queue address's query for the printer" {
+  add_queue Office "ipp://192.0.2.99?user=me@192.0.2.50"
+
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.50
+  [ "$status" -eq 2 ]
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
+
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99
+  [ "$status" -eq 0 ]
+  [ "$(cat "${MOCK_STATE_DIR}/last_lp_dest.txt")" = "Office" ]
+}
+
+@test "a queue with an IPv6 address needs --queue as well as --host for a test page" {
+  set_mock_device_uri "socket://[2001:db8::1]:9100"
+
+  for script in "$LUCKY_UNDER_TEST" "$PROVE_PRINT_UNDER_TEST"; do
+    rm -f "${MOCK_STATE_DIR}/last_lp_dest.txt"
+
+    run "$script" --host 192.0.2.25
+    [ "$status" -eq 2 ]
+    assert_output_contains "$output" "No print queue on this Mac uses 192.0.2.25. Pass --queue NAME."
+    assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
+
+    run "$script" --host 192.0.2.25 --queue HP_Test_Series__ABC123_
+    [ "$status" -eq 0 ]
+    [ "$(cat "${MOCK_STATE_DIR}/last_lp_dest.txt")" = "HP_Test_Series__ABC123_" ]
+  done
+}
+
 @test "prove-print --host with a name that does not resolve prints nothing" {
   add_queue Office "ipp://office-printer.invalid/ipp/print"
 
@@ -220,4 +260,17 @@ add_queue() {
   [ "$status" -eq 2 ]
   assert_output_contains "$output" "No print queue on this Mac uses typo.invalid."
   assert_file_not_exists "${MOCK_STATE_DIR}/last_lp_dest.txt"
+}
+
+@test "the repair command prove-print suggests names the printer in use" {
+  add_queue 'Office(2)' "socket://192.0.2.99:9100"
+
+  run "$PROVE_PRINT_UNDER_TEST" --queue 'Office(2)'
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" 'run: ./hp/repair.sh --execute --queue Office\(2\)'
+  assert_output_not_contains "$output" "--host"
+
+  run "$PROVE_PRINT_UNDER_TEST" --host 192.0.2.99
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" 'run: ./hp/repair.sh --execute --queue Office\(2\) --host 192.0.2.99'
 }

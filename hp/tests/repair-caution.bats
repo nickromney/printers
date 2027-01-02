@@ -134,6 +134,16 @@ count_resets() {
   assert_output_contains "$output" "print_engine_health=active"
 }
 
+@test "a job named like a processing job does not make the printer look busy" {
+  set_mock_state status_mode ready
+  set_mock_state ipp_mode spool-full
+  sed -i.bak -e 's/= report.pdf/= job-state=processing/' -e 's/job-state (enum) = processing/job-state (enum) = pending/' "${MOCK_BIN}/ipptool"
+
+  run "$SCRIPT_UNDER_TEST" --host 192.0.2.25 --plain
+
+  assert_output_contains "$output" "print_engine_health=stuck"
+}
+
 # ---- web services ----
 
 @test "a connection that drops because of the reset is not a reason to turn web services off" {

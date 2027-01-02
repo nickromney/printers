@@ -87,7 +87,7 @@ discover_host() {
     HOST="$(host_from_dnssd_lookup "$(dnssd_lookup_service "$TIMEOUT_SECONDS" "$device_uri")")"
   fi
   if [ -z "$HOST" ]; then
-    HOST="$(host_from_ipp_uri "$device_uri")"
+    HOST="$(host_from_device_uri "$device_uri")"
   fi
 }
 
@@ -120,7 +120,7 @@ ink_label() {
 print_ink_levels() {
   local marker_names="$1"
   local marker_levels="$2"
-  local names levels i name
+  local names levels i name level
 
   if [ -z "$marker_names" ] || [ -z "$marker_levels" ]; then
     printf 'Ink levels: (could not read from printer)\n'
@@ -133,7 +133,13 @@ print_ink_levels() {
   for i in "${!names[@]}"; do
     name="$(trim "${names[$i]}")"
     [ -n "$name" ] || continue
-    printf '  %s: %s%%\n' "$(ink_label "$name")" "$(trim "${levels[$i]:-}")"
+    level="$(trim "${levels[$i]:-}")"
+    if printf '%s' "$level" | grep -Eqx -- '-?[0-9]+'; then
+      level="$level%"
+    else
+      level="unknown"
+    fi
+    printf '  %s: %s\n' "$(ink_label "$name")" "$level"
   done
 }
 
@@ -209,6 +215,8 @@ send_test_page() {
 }
 
 main() {
+  local repair_args=()
+
   parse_args "$@"
 
   have lpstat || die "lpstat is required"
@@ -220,7 +228,12 @@ main() {
   fi
   [ -n "$QUEUE" ] || QUEUE="$(default_queue)" || exit $?
   [ -n "$QUEUE" ] || die "No CUPS printer queue found. Use --queue or connect a printer."
-  [ -n "$HOST" ] || discover_host
+  repair_args=(--queue "$QUEUE")
+  if [ -n "$HOST" ]; then
+    repair_args+=(--host "$HOST")
+  else
+    discover_host
+  fi
 
   printf '\n== Colour Test Print ==\n'
   printf 'Queue: %s\n' "$QUEUE"
@@ -234,7 +247,7 @@ main() {
   printf '  - One line should be printed in COLOUR (blue) ink\n'
   printf '\n'
   printf 'If the blue line did not print, your colour cartridge may need replacing.\n'
-  printf 'If nothing printed, run: ./hp/repair.sh --execute\n'
+  printf 'If nothing printed, run: %s\n' "$(repair_command "${repair_args[@]}")"
 }
 
 trap cleanup_temp_files EXIT

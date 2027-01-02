@@ -34,9 +34,15 @@ If the Mac print queue is disabled, `lucky.sh` re-enables it, even if you paused
 
 Without `--queue` or `--host`, the scripts use the default print queue, or the only one. If there are several and no default, they stop and ask for `--queue NAME`.
 
+Without `--host`, the printer's address comes from the queue: Bonjour, `ipp`, `ipps`, `http`, `https` or `socket`. Earlier versions found no printer behind the last three, and took the user name for the host in an address such as `ipp://user:password@host/`. An `lpd://` address is often a shared print server, so diagnostics and repairs use it only if you name it with `--host`. An `lpd` queue that macOS found through Bonjour names the device itself, so that one is used. An IPv6 address in brackets is not supported: no host is found, so name the printer with `--host`, and for `lucky.sh` and `prove-print.sh` the queue with `--queue` as well. Earlier versions took the part before its first colon for the host of an `ipp` or `ipps` queue. When matching a queue to `--host`, they also took the wrong host from a queue address with no path and an `@` after a `?`, such as `ipp://host?user=me@example`.
+
 If the queue is holding new jobs (`cupsdisable --hold`), `lucky.sh` prints the `sudo cupsenable --release NAME` command and leaves it held.
 
 `lucky.sh` repairs only a printer that is stuck or has logged an internal error. A printer that is busy is left alone, and so is one that waits for paper, a closed cover or similar: `lucky.sh` says what it needs. If a repair step failed, `lucky.sh` names it, still sends the test page, and exits 1.
+
+A repair by `lucky.sh` also turns off HP web services, which remote printing and ink subscriptions use, if the printer reports them as not connected or shows a subscription warning. The script cannot turn them back on: you set them up again at the printer. `lucky.sh` now says so when it has done this. Earlier versions did not, and their comments called the step a reset of the cloud connection, which was wrong.
+
+The repair command that `lucky.sh` and `prove-print.sh` suggest names the queue in use, and the host if you gave one or `lucky.sh` found its IPv4 address. Earlier versions named neither, so on a Mac with several printers the command could reset the default printer instead.
 
 With `--host`, both `lucky.sh` and `prove-print.sh` use the one print queue on this Mac whose device is that host, so the test page comes out of the printer you named. If no queue or more than one matches, they stop and ask for `--queue NAME`. A `--queue` you give is used as it is.
 
@@ -87,7 +93,7 @@ queue and cloud health retain their separate evidence.
 
 Use `--plain` on either wrapper when you need a stable `key=value` summary for scripts or fixtures instead of the full prose report. The repair script keeps the full repair steps behind the recipe so the public surface stays simple.
 
-When `--save-raw` is enabled, the script writes the unmodified responses to a timestamped directory so you can inspect the raw IPP, XML, and SNMP output later.
+When `--save-raw` is enabled, the script writes the unmodified responses to a timestamped directory so you can inspect the raw IPP, XML, and SNMP output later. What it shows in the terminal has control characters removed, because a printer could use them to hide or fake lines; earlier versions showed them as they came. Open a raw file in an editor rather than with `cat`.
 
 When `--monitor-printing` is enabled on `diagnostics.sh`, the script keeps sampling the live queue and printer state while a job is in flight. It captures:
 
@@ -105,7 +111,7 @@ It is for a printer you know is stuck: it does not check first, and it also ends
 
 1. `soft-reset-pjl`: sends a soft HP PJL reset over TCP port `9100`. This is a network soft reset, not a factory reset. Left out while the printer copies, scans, faxes or runs any other job that is not a print job. If the job list cannot be read, a note is printed and the reset is still sent; it may then end any job, copies, scans and faxes included.
 2. `cancel-connecting`: disables HP web services with a `PUT` of the writable fields to `/ePrint/ePrintConfigDyn.xml`, then checks that they are off. On tested printers this sets `RegistrationState=unregistered` and clears the HP Connected / Instant Ink panel warning without touching the local print queue. The script cannot register the printer again, so it acts only if the state read before the reset clearly says not connected, or the subscription shows a warning. It leaves them alone if any part of the state is not reported.
-3. `experimental-clear-jobs`: cancels print jobs that were `Processing` before the reset and still are, through HP's `/Jobs/JobList/{id}` API. If one remains and no other job is running, it sends a second reset. Jobs of any other category, or with none, are named and left alone.
+3. `experimental-clear-jobs`: cancels print jobs that were `Processing` before the reset and still are, through HP's `/Jobs/JobList/{id}` API. If one remains and no other job is running, it sends a second reset. Jobs of any other category, or with none, are named and left alone. A job whose address is not a plain path on the printer is named and not cancelled.
 
 It exits 1 if a step failed, which includes state that could not be read. `--plain` names each failed step as `repair_failed=STEP`, and each step left out as `repair_skipped=STEP` with a `repair_skipped_reason`. `lucky.sh` runs it with `--only-if-stuck JOBS`: it then looks again right before it resets the printer, turns off web services or cancels each job, and leaves that step, or the rest of it, out unless the printer is still stuck or degraded, both job lists can be read, and the print jobs are the ones `lucky.sh` saw. If it holds back it says why, and exits 1 only if a fault remains. A job that starts between that last look and the change can still be lost.
 
@@ -136,5 +142,7 @@ make test        # bats suites
 make complexity  # fail if any bash function exceeds cyclomatic complexity 10
 make mutation-execute SCRIPT=hp/lib/printer-common.sh  # mutation testing against the bats suites
 ```
+
+The mutation runner deletes its report directory and makes it again on every run, `--dry-run` included. It refuses a `--report-dir` that is not an earlier run, or that holds a file the runner does not write itself, such as your own notes; earlier versions deleted whatever was there.
 
 The mutation and complexity runners under `scripts/` are vendored from the `platform` repository.

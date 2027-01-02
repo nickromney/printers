@@ -163,6 +163,56 @@ setup() {
   assert_output_contains "$output" "ipv4=192.0.2.25"
 }
 
+@test "the host is found behind socket and user@ queue addresses" {
+  for uri in "socket://192.0.2.99:9100" "ipp://someone:example@192.0.2.99:631/ipp/print" "ipp://192.0.2.99?user=me@192.0.2.50"; do
+    setup_mock_printer_env
+    set_mock_device_uri "$uri"
+
+    run "$SCRIPT_UNDER_TEST" --plain
+    [ "$status" -eq 0 ]
+    assert_output_contains "$output" "host=192.0.2.99"
+    assert_output_contains "$output" "print_engine_health=active"
+
+    run "$PROVE_PRINT_UNDER_TEST"
+    [ "$status" -eq 0 ]
+    [ "$(tail -n 1 "${MOCK_STATE_DIR}/ipp_uris.txt")" = "ipp://192.0.2.99/ipp/print" ]
+  done
+}
+
+# An lpd address is often a shared print server, which a repair must not reset.
+@test "the address of an lpd queue is used only when --host names it" {
+  setup_mock_printer_env
+  set_mock_device_uri "lpd://192.0.2.99/queue"
+
+  run "$SCRIPT_UNDER_TEST" --plain
+  [ "$status" -eq 0 ]
+  assert_output_contains "$output" "host=unknown"
+
+  run "$REPAIR_SCRIPT_UNDER_TEST" --execute
+  [ "$status" -eq 1 ]
+  assert_output_contains "$output" "ERROR: No printer address was found from the queue, so nothing was repaired. Name the printer with --host."
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+
+  run "$REPAIR_SCRIPT_UNDER_TEST" --host 192.0.2.99 --execute
+  assert_file_contains "${MOCK_STATE_DIR}/last_nc_args.txt" "192.0.2.99 9100"
+}
+
+@test "a queue with an IPv6 address in brackets gives no host, not a broken one" {
+  for uri in "socket://[2001:db8::1]:9100" "lpd://[2001:db8::1]/queue" "ipp://someone:example@[2001:db8::1]:631/ipp/print"; do
+    setup_mock_printer_env
+    set_mock_device_uri "$uri"
+
+    run "$SCRIPT_UNDER_TEST" --plain
+    [ "$status" -eq 0 ]
+    assert_output_contains "$output" "host=unknown"
+
+    run "$REPAIR_SCRIPT_UNDER_TEST" --execute
+    [ "$status" -eq 1 ]
+    assert_output_contains "$output" "ERROR: No printer address was found from the queue, so nothing was repaired. Name the printer with --host."
+    assert_file_not_exists "${MOCK_STATE_DIR}/last_nc_args.txt"
+  done
+}
+
 @test "a signal during the reset stops the repair before the next step" {
   cat > "${MOCK_BIN}/nc" <<'MOCK'
 #!/usr/bin/env bash
@@ -214,7 +264,29 @@ MOCK
 
   [ "$status" -eq 1 ] # the job is still there
   assert_file_not_exists "${MOCK_STATE_DIR}/last_job_cancel_payload.xml"
-  assert_output_contains "$output" "Skipped job URL that is not a path on the printer: @other-host/Jobs/JobList/10"
+  assert_output_contains "$output" "Skipped job URL that is not a plain path on the printer: @other-host/Jobs/JobList/10"
+}
+
+@test "a job URL that curl would expand into many requests is skipped" {
+  set_mock_state job_list_mode processing
+  sed -i.bak 's#/Jobs/JobList/10</j:JobUrl>#/Jobs/JobList/[1-3]</j:JobUrl>#' "${MOCK_BIN}/curl"
+  mv "${MOCK_BIN}/curl" "${MOCK_BIN}/curl.mock"
+  cat > "${MOCK_BIN}/curl" <<'MOCK'
+#!/usr/bin/env bash
+request=" $* "
+echo "${request//$'\n'/ }" >> "${MOCK_PRINTER_STATE_DIR}/curl_args.txt"
+exec "$0.mock" "$@"
+MOCK
+  chmod +x "${MOCK_BIN}/curl"
+
+  run "$REPAIR_SCRIPT_UNDER_TEST" --host 192.0.2.25 --execute
+
+  [ "$status" -eq 1 ] # the job is still there
+  assert_file_not_exists "${MOCK_STATE_DIR}/last_job_cancel_payload.xml"
+  assert_output_contains "$output" "Skipped job URL that is not a plain path on the printer: /Jobs/JobList/[1-3]"
+  # Reads and the web services PUT alike. This run does not reach http_status.
+  assert_file_contains "${MOCK_STATE_DIR}/curl_args.txt" " -X PUT "
+  [ "$(grep -vc -- ' --globoff ' "${MOCK_STATE_DIR}/curl_args.txt")" -eq 0 ]
 }
 
 @test "an empty option value is refused, so repair cannot fall back to the default printer" {
