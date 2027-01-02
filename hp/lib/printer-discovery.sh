@@ -21,13 +21,14 @@ cleanup_temp_files() {
   done
 }
 
+# The message may name a host that the network gave.
 die() {
-  printf 'ERROR: %s\n' "$*" >&2
+  printable "ERROR: $*" >&2
   exit 1
 }
 
 usage_error() {
-  printf 'ERROR: %s\n' "$*" >&2
+  printable "ERROR: $*" >&2
   exit 2
 }
 
@@ -38,6 +39,24 @@ is_blank() {
 
 have() {
   command -v "$1" >/dev/null 2>&1
+}
+
+# Delete terminal control characters: a printer could use them to hide or fake
+# lines. Newline and tab stay. C1 codes, as UTF-8, become "?".
+strip_controls() {
+  LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed $'s/\xc2[\x80-\x9f]/?/g'
+}
+
+# Print text that may come from the printer, safe to show in a terminal.
+printable() {
+  printf '%s\n' "$1" | strip_controls
+}
+
+# Prints the repair command for the printer that the options "$@" name, so that
+# it does not fall back to the default queue.
+repair_command() {
+  printf './hp/repair.sh --execute'
+  [ "$#" -eq 0 ] || printf ' %q' "$@"
 }
 
 url_decode() {
@@ -157,9 +176,10 @@ host_from_dnssd_lookup() {
   printf '%s' "${host%.}"
 }
 
-host_from_ipp_uri() {
+# Prints nothing for an IPv6 address in brackets, which the scripts do not support.
+host_from_device_uri() {
   [ -z "$(bonjour_service "$1")" ] || return 0
-  printf '%s\n' "$1" | sed -En 's#^ipps?://([^/:?]*).*#\1#p' | head -n 1
+  printf '%s\n' "$1" | sed -En 's#^(ipps?|https?|socket|lpd)://([^/@?]*@)?([^[/:?]*).*#\3#p'
 }
 
 # For a name that does not resolve, dns-sd -G prints 0.0.0.0 and "No Such Record".
@@ -184,7 +204,7 @@ host_for_device_uri() {
 
   service_name="$(bonjour_service_name "$device_uri")"
   if [ -z "$service_name" ]; then
-    printf '%s\n' "$device_uri" | sed -En 's#^(ipps?|https?|socket|lpd)://([^/@]*@)?([^/:?]*).*#\3#p'
+    host_from_device_uri "$device_uri"
   elif have dns-sd; then
     host_from_dnssd_lookup "$(dnssd_lookup_service "$timeout" "$device_uri")"
   fi

@@ -11,7 +11,8 @@
 # What it does:
 #   1. Finds your printer automatically (or uses --host if given)
 #   2. Checks if anything looks wrong
-#   3. Tries to fix it if so (clears stuck jobs, resets cloud connection,
+#   3. Tries to fix it if so (resets the printer, clears stuck jobs, turns off
+#      HP web services if they are not connected, which it cannot undo, and
 #      re-enables a disabled Mac queue, unless --host is given). Leaves a
 #      printer alone that is busy or waiting for a person, and says why
 #   4. Sends a test page with black and colour ink to prove the printer works
@@ -43,6 +44,10 @@ Options:
                 if there is not exactly one, stops and changes nothing.
   -h, --help    Show this help text.
 
+A repair turns off HP web services (remote printing, ink subscription) if the
+printer reports them as not connected or shows a subscription warning. This
+script cannot turn them back on: set them up again at the printer. It says so
+when it has done it.
 A printer that is busy, or waiting for paper or another action, is left alone.
 Looks again right before a reset; a job that starts in the moment between that
 look and the reset can still be lost.
@@ -151,19 +156,34 @@ enable_mac_queue() {
   fi
 }
 
-# Say what was found on a printer that is not repaired. $3 is the queue plan.
+# Say what was found on a printer that is not repaired. $3 is the queue plan;
+# the rest are the options that name the printer.
 report_unrepaired_printer() {
-  case "$1:$3" in
-    unknown:*) printf '  Printer status could not be read. The test page below checks printing.\n  Reason: %s\n' "$2" ;;
-    needs-attention:*) printf '  The printer needs attention: %s\n' "$2" ;;
+  local health="$1" detail="$2" queue_plan="$3"
+  shift 3
+
+  case "$health:$queue_plan" in
+    unknown:*) printf '  Printer status could not be read. The test page below checks printing.\n  Reason: %s\n' "$detail" ;;
+    needs-attention:*) printf '  The printer needs attention: %s\n' "$detail" ;;
     active:*)
-      printf '  The printer was left alone: %s.\n' "$2"
-      printf '  If a job has been stuck for a long time, run ./hp/repair.sh --execute, which ends it.\n'
+      printf '  The printer was left alone: %s.\n' "$detail"
+      printf '  If a job has been stuck for a long time, run this, which ends it: %s\n' "$(repair_command "$@")"
       ;;
     *:nothing) printf '  Everything looks OK.\n' ;;
     *:release) printf '  The printer looks OK, but the print queue on this Mac is holding new jobs.\n' ;;
     *) printf '  The printer looks OK, but the print queue on this Mac is disabled.\n' ;;
   esac
+}
+
+# Say that HP web services were turned off, from repair.sh --plain output $1.
+report_web_services() {
+  plain_field "$1" repair_action | grep -qx cancel-connecting || return 0
+  if plain_field "$1" repair_failed | grep -qx cancel-connecting; then
+    printf '  HP web services (remote printing, ink subscription) may have been turned off.\n'
+  else
+    printf '  HP web services (remote printing, ink subscription) were turned off.\n'
+  fi
+  printf '  If you use them, set them up again at the printer. This script cannot do that.\n'
 }
 
 # Repair the fault seen with print jobs $1; the rest are options for repair.sh.
@@ -176,11 +196,12 @@ repair_printer() {
   output="$("$script_dir/repair.sh" --execute --plain --only-if-stuck "$seen_jobs" "$@")" || status=1
   if [ -n "$(plain_field "$output" repair_action)" ]; then
     [ "$status" -eq 0 ] || printf '  Some repair steps failed. They are named above.\n'
+    report_web_services "$output"
     printf '  Repair attempted. The test page below will help check whether printing works.\n'
   else
     printf '  The printer was left as it is, for the reason above.\n'
-    printf '  Wait for any job to finish, then run ./hp/lucky.sh again.\n'
-    printf '  If a job stays stuck, run ./hp/repair.sh --execute, which ends every print job.\n'
+    printf '  Wait for any job to finish, then run the same command again.\n'
+    printf '  If a job stays stuck, run this, which ends every print job: %s\n' "$(repair_command "$@")"
   fi
   return "$status"
 }
@@ -224,7 +245,8 @@ main() {
     repair_printer "$(plain_field "$diag_output" processing_print_jobs)" \
       ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"} || repair_failed=1
   else
-    report_unrepaired_printer "$print_engine_health" "$(plain_field "$diag_output" print_engine_detail)" "$mac_queue_plan"
+    report_unrepaired_printer "$print_engine_health" "$(plain_field "$diag_output" print_engine_detail)" "$mac_queue_plan" \
+      ${queue_args[@]+"${queue_args[@]}"} ${host_args[@]+"${host_args[@]}"}
   fi
   # Last, so that no held job reaches the printer while it is being reset.
   apply_mac_queue_plan "$mac_queue_plan" "$queue"

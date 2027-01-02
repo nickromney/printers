@@ -281,8 +281,8 @@ esac'
 
   run "$LUCKY_UNDER_TEST"
 
-  assert_output_contains "$output" "Wait for any job to finish, then run ./hp/lucky.sh again."
-  assert_output_contains "$output" "If a job stays stuck, run ./hp/repair.sh --execute, which ends every print job."
+  assert_output_contains "$output" "Wait for any job to finish, then run the same command again."
+  assert_output_contains "$output" "If a job stays stuck, run this, which ends every print job: ./hp/repair.sh --execute --queue HP_Test_Series__ABC123_ --host 192.0.2.25"
 }
 
 @test "a job list that gives no answer is never healthy" {
